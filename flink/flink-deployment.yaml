@@ -1,0 +1,103 @@
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: flink-sql-benchmark
+  labels:
+    app: flink-sql-benchmark
+spec:
+  image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/flink:latest
+  imagePullPolicy: Always
+  flinkVersion: v2_2
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "4"
+    # Stateless SQL pipeline: checkpoints only commit Kafka offsets, which keeps
+    # consumer-group lag observable during a run.
+    execution.checkpointing.interval: "60000"
+    # No stateful operators, so leave managed memory to the JVM heap instead.
+    # taskmanager.memory.managed.fraction: "0.05"
+    rest.profiling.enabled: "true"
+    # OpenTelemetry reporter (bundled plugin) pushes OTLP/gRPC straight to the
+    # CloudWatch agent — no scrape port. gRPC endpoint is host:port (no path).
+    # scope.variables.additional adds the engine/scenario labels; bump scenario
+    # per measured run.
+    metrics.reporters: otel
+    metrics.reporter.otel.factory.class: org.apache.flink.metrics.otel.OpenTelemetryMetricReporterFactory
+    metrics.reporter.otel.exporter.endpoint: http://cloudwatch-agent.amazon-cloudwatch:4317
+    metrics.reporter.otel.exporter.protocol: gRPC
+    metrics.reporter.otel.scope.variables.additional: engine:flink,scenario:projection
+  serviceAccount: flink
+  jobManager:
+    resource:
+      cpu: 1
+      memory: "2Gi"
+    podTemplate:
+      spec:
+        nodeSelector:
+          eks.amazonaws.com/nodegroup: common
+  taskManager:
+    resource:
+      cpu: 3
+      memory: "13Gi"
+    podTemplate:
+      spec:
+        nodeSelector:
+          eks.amazonaws.com/nodegroup: bench
+  podTemplate:
+    spec:
+      containers:
+        - name: flink-main-container
+          env:
+            # Kafka connection (MSK, SASL/SCRAM). Reuses the shared MSK secret;
+            # the job reads these plain env-var names, matching the secret keys 1:1.
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: KAFKA_SECURITY_PROTOCOL
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SECURITY_PROTOCOL
+            - name: KAFKA_SASL_MECHANISM
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_MECHANISM
+            - name: KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_USERNAME
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_PASSWORD
+            - name: SCHEMA_REGISTRY_URL
+              value: "http://schema-registry:8081"
+            - name: KAFKA_TOPIC
+              value: "test.user"
+            # The job always reads from earliest (scan.startup.mode); bump the
+            # suffix per measured run so broker-side lag metrics track that run
+            # instead of stale committed offsets (see README).
+            - name: KAFKA_CONSUMER_GROUP
+              value: "flink-bench-1"
+            # Scenario selection: projection or filter (see SqlBenchmarkJob).
+            - name: SCENARIO
+              value: "projection"
+  job:
+    jarURI: local:///opt/flink/usrlib/flink-sql-benchmark-1.0.0.jar
+    entryClass: com.goldsky.benchmark.flink.SqlBenchmarkJob
+    parallelism: 4
+  logConfiguration:
+    log4j-console.properties: |+
+      rootLogger = ERROR, STDOUT
+
+      appender.console.name = STDOUT
+      appender.console.type = Console
+      appender.console.layout.type = PatternLayout
+      appender.console.layout.pattern = [%-5level] %d{yyyy-MM-dd HH:mm:ss.SSS} [%t] %c{1} - %msg%n
+
+      logger.flinkcheckpointcoordinator.name = org.apache.flink.runtime.checkpoint.CheckpointCoordinator
+      logger.flinkcheckpointcoordinator.level = INFO

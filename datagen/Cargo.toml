@@ -1,0 +1,14 @@
+[package]
+name = "datagen"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rdkafka = { version = "0.37.0", features = ["ssl", "tracing"] }
+apache-avro = { version = "0.17", default-features = false }
+schema_registry_converter = { version = "=4.3.0", features = ["avro"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+fastrand = "2"

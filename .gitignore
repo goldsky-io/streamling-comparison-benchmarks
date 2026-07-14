@@ -1,0 +1,20 @@
+# IDE
+.idea/
+*.iml
+
+# Secrets (rendered locally, never committed)
+*-secret.yaml
+
+# Terraform local state / vars / provider cache
+**/.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfvars
+
+# Flink build artifacts / local env
+**/target/
+dependency-reduced-pom.xml
+.env
+
+# macOS
+.DS_Store

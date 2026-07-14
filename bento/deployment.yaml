@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bento
+  labels:
+    app: bento
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bento
+  template:
+    metadata:
+      labels:
+        app: bento
+        # Relabeled onto the scraped metrics by the CloudWatch agent; bump
+        # scenario per measured run.
+        engine: bento
+        scenario: projection
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "4195"
+        prometheus.io/path: "/metrics"
+    spec:
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: bench
+      volumes:
+        - name: pipelines
+          configMap:
+            name: bento-pipelines
+      containers:
+        - name: bento
+          # Bento is configured entirely by YAML, so it runs the upstream image
+          # directly (no custom build / ECR repo, unlike flink and streamling).
+          image: ghcr.io/warpstreamlabs/bento:1.18.1
+          # Scenario selection: projection.yaml or filter.yaml (see configmap.yaml).
+          args: ["-c", "/config/projection.yaml"]
+          ports:
+            # Prometheus metrics (bento_input_received / bento_output_sent, etc.) at /metrics.
+            - name: metrics
+              containerPort: 4195
+          resources:
+            requests:
+              cpu: "3"
+              memory: "13Gi"
+          volumeMounts:
+            - name: pipelines
+              mountPath: /config
+              readOnly: true
+          env:
+            # Kafka connection (MSK, SASL/SCRAM). Reuses the shared MSK secret.
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_USERNAME
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_PASSWORD
+            - name: SCHEMA_REGISTRY_URL
+              value: "http://schema-registry:8081"
+            - name: KAFKA_TOPIC
+              value: "test.user"
+            # Bump the suffix before each measured run: a fresh consumer group
+            # re-reads the topic from oldest (see README).
+            - name: KAFKA_CONSUMER_GROUP
+              value: "bento-bench-1"

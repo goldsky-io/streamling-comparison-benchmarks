@@ -1,0 +1,99 @@
+# Single-node Confluent Schema Registry backed by MSK (SASL/SCRAM over TLS).
+# All benchmark modules (datagen, flink, streamling) resolve Avro schemas from
+# http://schema-registry:8081. Single instance is fine for benchmarks: clients
+# cache schema ids, so a pod restart only briefly blocks new registrations.
+#
+# MSK broker TLS certs chain to Amazon Trust Services roots (in the default JVM
+# truststore), so no truststore configuration is needed. SR creates the
+# compacted `_schemas` topic itself via AdminClient; MSK Express brokers force
+# replication factor 3, which matches the setting below.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: schema-registry
+  labels:
+    app: schema-registry
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: schema-registry
+  template:
+    metadata:
+      labels:
+        app: schema-registry
+    spec:
+      # Stop Kubernetes injecting Docker-link env vars for the schema-registry
+      # Service (SCHEMA_REGISTRY_PORT=tcp://..., SCHEMA_REGISTRY_SERVICE_HOST, ...).
+      # The Confluent image turns every SCHEMA_REGISTRY_* var into a config
+      # property, so those injected vars pollute the config (and trigger the
+      # "PORT is deprecated" warning).
+      enableServiceLinks: false
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: common
+      containers:
+        - name: schema-registry
+          image: confluentinc/cp-schema-registry:8.2.2
+          ports:
+            - containerPort: 8081
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "768Mi"
+            limits:
+              memory: "1Gi"
+          env:
+            - name: KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_USERNAME
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_PASSWORD
+            - name: SCHEMA_REGISTRY_HOST_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SCHEMA_REGISTRY_LISTENERS
+              value: "http://0.0.0.0:8081"
+            - name: SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: SCHEMA_REGISTRY_KAFKASTORE_SECURITY_PROTOCOL
+              value: "SASL_SSL"
+            - name: SCHEMA_REGISTRY_KAFKASTORE_SASL_MECHANISM
+              value: "SCRAM-SHA-512"
+            # Composed from the secret values above via k8s $(VAR) expansion;
+            # the trailing semicolon is required by JAAS.
+            - name: SCHEMA_REGISTRY_KAFKASTORE_SASL_JAAS_CONFIG
+              value: 'org.apache.kafka.common.security.scram.ScramLoginModule required username="$(KAFKA_SASL_USERNAME)" password="$(KAFKA_SASL_PASSWORD)";'
+            - name: SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR
+              value: "3"
+            - name: SCHEMA_REGISTRY_HEAP_OPTS
+              value: "-Xms512m -Xmx512m"
+            - name: SCHEMA_REGISTRY_LOG4J_ROOT_LOGLEVEL
+              value: "INFO"
+          readinessProbe:
+            httpGet:
+              path: /subjects
+              port: 8081
+            initialDelaySeconds: 20
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: schema-registry
+  labels:
+    app: schema-registry
+spec:
+  selector:
+    app: schema-registry
+  ports:
+    - port: 8081
+      targetPort: 8081

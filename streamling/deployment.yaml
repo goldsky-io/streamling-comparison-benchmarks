@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: streamling
+  labels:
+    app: streamling
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: streamling
+  template:
+    metadata:
+      labels:
+        app: streamling
+    spec:
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: bench
+      volumes:
+        - name: pipelines
+          configMap:
+            name: streamling-pipelines
+      containers:
+        - name: streamling
+          image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/streamling:latest
+          imagePullPolicy: Always
+          # Scenario selection: projection.yaml or filter.yaml (see configmap.yaml).
+          args: ["/opt/streamling/pipelines/projection.yaml"]
+          resources:
+            requests:
+              cpu: "3"
+              memory: "13Gi"
+          volumeMounts:
+            - name: pipelines
+              mountPath: /opt/streamling/pipelines
+              readOnly: true
+          env:
+            # Kafka source connection (MSK, SASL/SCRAM). Reuses the shared MSK secret.
+            - name: STREAMLING__KAFKA_SOURCE__BROKERS
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: STREAMLING__KAFKA_SOURCE__SECURITY_PROTOCOL
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SECURITY_PROTOCOL
+            - name: STREAMLING__KAFKA_SOURCE__SASL_MECHANISM
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_MECHANISM
+            - name: STREAMLING__KAFKA_SOURCE__SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_USERNAME
+            - name: STREAMLING__KAFKA_SOURCE__SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_PASSWORD
+            - name: STREAMLING__KAFKA_SOURCE__SCHEMA_REGISTRY_URL
+              value: "http://schema-registry:8081"
+            # Read position comes from the state backend (fresh per pod, see
+            # below), not the group; bump the suffix per measured run so
+            # broker-side lag metrics track that run (see README).
+            - name: STREAMLING__KAFKA_SOURCE__CONSUMER_GROUP_ID
+              value: "streamling-bench-1"
+            # The default ./state.db lands in the read-only /opt/streamling;
+            # /tmp is writable and per-pod, so every new pod starts with fresh
+            # checkpoint state (stale state would override starting_offsets).
+            - name: STREAMLING__STATE_BACKEND__SQLITE__DATABASE_PATH
+              value: "/tmp/state.db"
+            # Push OTLP metrics to the CloudWatch agent's OTLP receiver; the agent
+            # forwards them to CloudWatch's OTLP metrics endpoint (PromQL). The
+            # endpoint is used verbatim, so it must include the /v1/metrics path.
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__INGESTION_ENDPOINT
+              value: "http://cloudwatch-agent.amazon-cloudwatch:4318/v1/metrics"
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__ENDPOINT_PROTOCOL
+              value: "http/protobuf"
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__BATCH_INTERVAL_SECS
+              value: "10"
+            # engine/scenario become metric labels; bump scenario per measured run.
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__GLOBAL_TAGS
+              value: "engine:streamling,scenario:projection"

@@ -1,0 +1,49 @@
+{
+    "type": "record",
+    "name": "UserRecord",
+    "fields": [
+        {"name": "id", "type": "long"},
+        {"name": "username", "type": "string"},
+        {"name": "email", "type": "string"},
+        {"name": "country", "type": "string"},
+        {"name": "device", "type": "string"},
+        {"name": "price", "type": {"type": "bytes", "logicalType": "decimal", "precision": 20, "scale": 4}},
+        {
+          "name": "timestamp",
+          "type": {
+            "type": "long",
+            "logicalType": "timestamp-millis"
+          }
+        },
+        {
+          "name": "categories",
+          "type": {
+            "type": "array",
+            "items": [
+              "null",
+              "long"
+            ]
+          }
+        },
+        {
+          "name": "metadata",
+          "type": {
+            "name": "metadataNotNull",
+            "type": "record",
+            "fields": [
+              {
+                "name": "comment",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        {"name": "address", "type": "string", "default": ""},
+        {"name": "bio", "type": "string", "default": ""},
+        {"name": "session_token", "type": "string", "default": ""},
+        {"name": "user_agent", "type": "string", "default": ""},
+        {"name": "login_count", "type": "int", "default": 0},
+        {"name": "total_bytes", "type": "long", "default": 0},
+        {"name": "total_events", "type": "long", "default": 0}
+    ]
+}

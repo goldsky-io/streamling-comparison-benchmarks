@@ -1,0 +1,6 @@
+# Copy to terraform.tfvars (gitignored) and fill in real values. These variables
+# have no defaults, so terraform requires them at plan/apply time.
+
+vpc_id            = "vpc-xxxxxxxxxxxxxxxxx" # VPC to deploy EKS + MSK into
+admin_cidr        = "203.0.113.10/32"       # your IP/CIDR for the EKS public API + SG admin rules
+msk_sasl_password = "change-me"             # MSK SASL/SCRAM password (mirror in streamling-msk-secret.yaml)

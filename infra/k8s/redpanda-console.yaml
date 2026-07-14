@@ -1,0 +1,75 @@
+# Redpanda Console — a web UI to browse the MSK cluster (topics, messages,
+# consumer groups). Reaches MSK over SASL/SCRAM + TLS with the shared
+# streamling-msk secret, and points at the in-cluster Schema Registry so the
+# Avro (Confluent wire format) messages decode instead of showing as bytes.
+#
+# Access: kubectl port-forward svc/redpanda-console 8080:80 → http://localhost:8080
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redpanda-console
+  labels:
+    app: redpanda-console
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redpanda-console
+  template:
+    metadata:
+      labels:
+        app: redpanda-console
+    spec:
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: common
+      containers:
+        - name: redpanda-console
+          image: docker.redpanda.com/redpandadata/console:v3.8.0
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+          env:
+            - name: KAFKA_BROKERS
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: KAFKA_TLS_ENABLED
+              value: "true"
+            - name: KAFKA_SASL_ENABLED
+              value: "true"
+            - name: KAFKA_SASL_MECHANISM
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_MECHANISM
+            - name: KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_USERNAME
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_PASSWORD
+            - name: SCHEMAREGISTRY_ENABLED
+              value: "true"
+            - name: SCHEMAREGISTRY_URLS
+              value: "http://schema-registry:8081"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redpanda-console
+  labels:
+    app: redpanda-console
+spec:
+  selector:
+    app: redpanda-console
+  ports:
+    - port: 80
+      targetPort: 8080

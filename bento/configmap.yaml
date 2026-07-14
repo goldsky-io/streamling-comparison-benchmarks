@@ -1,0 +1,86 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bento-pipelines
+data:
+  # Two benchmark pipelines mirroring the flink/streamling scenarios, expressed
+  # in Bento (https://warpstreamlabs.github.io/bento/). Both read the datagen
+  # Avro topic via kafka_franz + a Confluent Schema Registry decode, transform
+  # with a Bloblang mapping, and discard results in a drop (no-op) output — so
+  # the benchmark measures source decode + mapping compute only.
+  #
+  # Connection settings come from ${ENV} vars (see deployment.yaml). MSK always
+  # uses TLS + SASL/SCRAM, so those are fixed here; only the credentials, broker
+  # list, topic, group, and registry URL are injected.
+
+  # Scenario 1 — projection: keep every decoded column, lower-case country, and
+  # add one arithmetic column. Note: the Confluent decoder surfaces the Avro
+  # decimal `price` as raw bytes (not a number), so — unlike the Flink/streamling
+  # SQL that multiplies `price` — the arithmetic here runs on the numeric
+  # `total_bytes` field. Selectivity 1.0 (no rows dropped).
+  projection.yaml: |
+    input:
+      kafka_franz:
+        seed_brokers: [ "${KAFKA_BOOTSTRAP_SERVERS}" ]
+        topics: [ "${KAFKA_TOPIC}" ]
+        consumer_group: "${KAFKA_CONSUMER_GROUP}"
+        start_from_oldest: true
+        tls:
+          enabled: true
+        sasl:
+          - mechanism: SCRAM-SHA-512
+            username: "${KAFKA_SASL_USERNAME}"
+            password: "${KAFKA_SASL_PASSWORD}"
+    pipeline:
+      processors:
+        - schema_registry_decode:
+            url: "${SCHEMA_REGISTRY_URL}"
+            avro_raw_json: true
+        - mapping: |
+            root = this
+            root.country = this.country.lowercase()
+            root.total_bytes_scaled = this.total_bytes * 1.1
+    output:
+      drop: {}
+    metrics:
+      prometheus: {}
+      # Prefix every metric name (bento emits none by default) to match the
+      # streamling_/flink_ convention. `this` is the metric name.
+      mapping: |
+        root = "bento_" + this
+
+  # Scenario 2 — filter: pass only rows where id % 10 == 0 (~10% of uniform
+  # random ids) and emit a thin projection, exercising predicate evaluation at a
+  # 10:1 source:sink work ratio. `deleted()` drops a message from the stream.
+  filter.yaml: |
+    input:
+      kafka_franz:
+        seed_brokers: [ "${KAFKA_BOOTSTRAP_SERVERS}" ]
+        topics: [ "${KAFKA_TOPIC}" ]
+        consumer_group: "${KAFKA_CONSUMER_GROUP}"
+        start_from_oldest: true
+        tls:
+          enabled: true
+        sasl:
+          - mechanism: SCRAM-SHA-512
+            username: "${KAFKA_SASL_USERNAME}"
+            password: "${KAFKA_SASL_PASSWORD}"
+    pipeline:
+      processors:
+        - schema_registry_decode:
+            url: "${SCHEMA_REGISTRY_URL}"
+            avro_raw_json: true
+        - mapping: |
+            root = if this.id % 10 == 0 {
+              this.with("id", "username", "email", "country", "timestamp")
+            } else {
+              deleted()
+            }
+    output:
+      drop: {}
+    metrics:
+      prometheus: {}
+      # Prefix every metric name (bento emits none by default) to match the
+      # streamling_/flink_ convention. `this` is the metric name.
+      mapping: |
+        root = "bento_" + this

@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: streamling-pipelines
+data:
+  # Two benchmark pipelines over the datagen UserRecord schema
+  # (datagen/src/user_record.avsc). Both read the same Avro topic (Confluent
+  # wire format + Schema Registry) and discard results in a blackhole sink, so
+  # the benchmark measures source decode + SQL compute only.
+
+  # Scenario 1 — projection: select every payload column (so projection
+  # pushdown cannot prune the decode) plus per-row compute; emits every row
+  # (selectivity 1.0).
+  projection.yaml: |
+    sources:
+      kafka_source:
+        type: kafka
+        topic: test.user
+        starting_offsets: earliest
+        primary_key: id
+    transforms:
+      projected:
+        type: sql
+        primary_key: id
+        sql: |
+          SELECT id, username, email, lower(country) AS country, device,
+                 price, price * 1.1 AS price_with_fee, "timestamp",
+                 categories, metadata, address, bio, session_token, user_agent,
+                 login_count, total_bytes, total_events
+          FROM kafka_source
+    sinks:
+      sink:
+        type: blackhole
+        from: projected
+
+  # Scenario 2 — filter: thin projection with a predicate that passes ~10% of
+  # rows (datagen ids are uniform random, so id % 10 = 0 matches ~1 in 10),
+  # exercising predicate evaluation at a 10:1 source:sink work ratio.
+  filter.yaml: |
+    sources:
+      kafka_source:
+        type: kafka
+        topic: test.user
+        starting_offsets: earliest
+        primary_key: id
+    transforms:
+      projected:
+        type: sql
+        primary_key: id
+        sql: |
+          SELECT id, username, email, country, "timestamp"
+          FROM kafka_source
+          WHERE id % 10 = 0
+    sinks:
+      sink:
+        type: blackhole
+        from: projected

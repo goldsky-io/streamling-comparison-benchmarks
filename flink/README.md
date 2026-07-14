@@ -1,0 +1,103 @@
+# flink
+
+Flink 2.2 Table API benchmark job. The current scenarios read Kafka (Avro via
+Confluent Schema Registry) → SQL → blackhole; more will be added over time. See the
+[root README](../README.md) for the scenario definitions and the overall benchmark
+protocol.
+
+`SqlBenchmarkJob` creates the `kafka_source` table over the datagen topic (DDL
+columns mirror [`user_record.avsc`](../datagen/src/user_record.avsc)), runs the
+scenario selected by the `SCENARIO` env var (`projection` or `filter`), and writes
+to an anonymous blackhole sink.
+
+## Build
+
+Requires JDK 17.
+
+```sh
+mvn test        # planning smoke test: validates DDL options + scenario SQL, no cluster needed
+mvn package     # fat jar with the Kafka connector + avro-confluent format bundled
+```
+
+Image (from the repo root, on Apple Silicon add `--platform linux/amd64`):
+
+```sh
+docker build --platform linux/amd64 -t 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/flink:latest flink/
+```
+
+## Install the operator
+
+The [Flink Kubernetes Operator](https://nightlies.apache.org/flink/flink-kubernetes-operator-docs-release-1.15/)
+1.15 runs the `FlinkDeployment`. Install it once per cluster
+([quick start](https://nightlies.apache.org/flink/flink-kubernetes-operator-docs-release-1.15/docs/try-flink-kubernetes-operator/quick-start/)):
+
+```sh
+# 1. cert-manager (required by the operator's admission webhook)
+kubectl apply -f https://github.com/jetstack/cert-manager/releases/download/v1.18.2/cert-manager.yaml
+
+# 2. operator Helm chart, version 1.15.0
+helm repo add flink-operator-repo https://downloads.apache.org/flink/flink-kubernetes-operator-1.15.0/
+helm install flink-kubernetes-operator flink-operator-repo/flink-kubernetes-operator
+
+# 3. verify the operator pod is running
+kubectl get pods
+```
+
+If the Helm repo URL 404s (Apache keeps only the latest release on `downloads`),
+use `https://archive.apache.org/dist/flink/flink-kubernetes-operator-1.15.0/`.
+
+The chart also creates the `flink` service account and its Role/RoleBinding in the
+operator's namespace — that is the `serviceAccount: flink` the `FlinkDeployment`
+runs as (it lets the job manager create task-manager pods and HA config maps), so
+no service account manifest ships in this module. Deploy the `FlinkDeployment` in
+the operator's namespace; to run it elsewhere, recreate that RBAC in the target
+namespace per the operator's
+[RBAC docs](https://nightlies.apache.org/flink/flink-kubernetes-operator-docs-release-1.15/docs/operations/rbac/).
+
+## Deploy
+
+Also needs the `streamling-msk` secret and the in-cluster Schema Registry (see
+root README).
+
+```sh
+kubectl apply -f flink/flink-deployment.yaml
+```
+
+Configuration lives in the `FlinkDeployment` env vars: `SCENARIO`, `KAFKA_TOPIC`,
+`KAFKA_CONSUMER_GROUP`, plus the MSK connection from the secret. Job parallelism
+is set by `spec.job.parallelism` (4) in `flink-deployment.yaml`. The job manager
+runs on the `common` node group; the task manager (3 CPU / 13 Gi, 4 slots,
+parallelism 4) on the `bench` node group.
+
+## Benchmarking
+
+Per measured run:
+
+1. Set `SCENARIO`, bump `KAFKA_CONSUMER_GROUP`, and set `scenario` in
+   `metrics.reporter.otel.scope.variables.additional` to match, then
+   `kubectl apply -f flink/flink-deployment.yaml` — the operator redeploys the
+   job. The source always re-reads from earliest (`scan.startup.mode` =
+   `earliest-offset`); the fresh group name is so broker-side lag metrics track
+   this run instead of a previous run's committed offsets.
+2. Engine metrics: the job's OpenTelemetry reporter (bundled `metrics-otel`
+   plugin, enabled in `flinkConfiguration`) pushes OTLP/gRPC straight to the
+   CloudWatch agent — no scrape port — which forwards to CloudWatch (PromQL /
+   Query Studio — see the root [README Metrics](../README.md#metrics)), labeled
+   `engine`/`scenario`. Throughput comes from the Flink source/sink operator
+   metrics `numRecordsInPerSecond` / `numRecordsOut` and `busyTimeMsPerSecond`
+   (confirm the exact OTLP-exported metric name in Query Studio). The Flink UI
+   (`kubectl port-forward svc/flink-sql-benchmark-rest 8081`) shows `numRecordsIn`
+   live.
+3. Wall clock = job start (UI) until source lag reaches zero / `numRecordsIn`
+   stops growing at the preloaded count.
+
+First run against a freshly registered schema: check the task manager logs for
+Avro deserialization errors before trusting numbers — the reader schema is derived
+from the DDL, so a DDL/`user_record.avsc` mismatch surfaces there (nullable
+columns silently null-fill on field-name typos).
+
+## Local
+
+`.env` (gitignored) holds local defaults for running against a local Kafka +
+Schema Registry (e.g. the Redpanda one-liner in [`datagen/README.md`](../datagen/README.md)).
+The planning smoke test (`mvn test`) covers SQL/DDL validity without any services.
