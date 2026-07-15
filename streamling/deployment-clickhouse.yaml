@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: streamling-clickhouse
+  labels:
+    app: streamling-clickhouse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: streamling-clickhouse
+  template:
+    metadata:
+      labels:
+        app: streamling-clickhouse
+    spec:
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: bench
+      volumes:
+        - name: pipelines
+          configMap:
+            name: streamling-pipelines
+      containers:
+        - name: streamling
+          image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/streamling:latest
+          imagePullPolicy: Always
+          args: ["/opt/streamling/pipelines/clickhouse.yaml"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+          volumeMounts:
+            - name: pipelines
+              mountPath: /opt/streamling/pipelines
+              readOnly: true
+          env:
+            # R2 (S3 API) — the file source's object_store reads these standard
+            # AWS_* vars from the environment; there is no s3 config section.
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: r2-credentials
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: r2-credentials
+                  key: AWS_SECRET_ACCESS_KEY
+            - name: AWS_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  name: r2-credentials
+                  key: AWS_ENDPOINT
+            # R2 has no real regions; the SDK still requires a value.
+            - name: AWS_REGION
+              value: "auto"
+            # ClickHouse sink connection (global app config, not per-sink).
+            - name: STREAMLING__CLICKHOUSE_SINK__URL
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_URL
+            - name: STREAMLING__CLICKHOUSE_SINK__USER
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_USER
+            - name: STREAMLING__CLICKHOUSE_SINK__PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_PASSWORD
+            - name: STREAMLING__CLICKHOUSE_SINK__DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_DATABASE
+            # The default ./state.db lands in the read-only /opt/streamling;
+            # /tmp is writable and per-pod, so every new pod starts with fresh
+            # checkpoint state and re-reads the prefix from scratch.
+            - name: STREAMLING__STATE_BACKEND__SQLITE__DATABASE_PATH
+              value: "/tmp/state.db"
+            # Push OTLP metrics to the CloudWatch agent's OTLP receiver; the agent
+            # forwards them to CloudWatch's OTLP metrics endpoint (PromQL). The
+            # endpoint is used verbatim, so it must include the /v1/metrics path.
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__INGESTION_ENDPOINT
+              value: "http://cloudwatch-agent.amazon-cloudwatch:4318/v1/metrics"
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__ENDPOINT_PROTOCOL
+              value: "http/protobuf"
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__BATCH_INTERVAL_SECS
+              value: "10"
+            # engine/scenario become metric labels.
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__GLOBAL_TAGS
+              value: "engine:streamling,scenario:clickhouse"

@@ -1,22 +1,32 @@
 # flink
 
-Flink 2.2 Table API benchmark job. The current scenarios read Kafka (Avro via
-Confluent Schema Registry) → SQL → blackhole; more will be added over time. See the
-[root README](../README.md) for the scenario definitions and the overall benchmark
-protocol.
+Flink 2.2 benchmark jobs. The Kafka scenarios read Kafka (Avro via Confluent
+Schema Registry) → SQL → blackhole; the `clickhouse` scenario reads Parquet from
+R2 → ClickHouse. See the [root README](../README.md) for the scenario
+definitions and the overall benchmark protocol. Both jobs ship in the same uber
+jar; the `FlinkDeployment`'s `entryClass` selects one.
 
-`SqlBenchmarkJob` creates the `kafka_source` table over the datagen topic (DDL
-columns mirror [`user_record.avsc`](../datagen/src/user_record.avsc)), runs the
-scenario selected by the `SCENARIO` env var (`projection` or `filter`), and writes
-to an anonymous blackhole sink.
+`SqlBenchmarkJob` (Table API) creates the `kafka_source` table over the datagen
+topic (DDL columns mirror [`user_record.avsc`](../datagen/src/user_record.avsc)),
+runs the scenario selected by the `SCENARIO` env var (`projection` or `filter`),
+and writes to an anonymous blackhole sink.
+
+`ClickHouseBenchmarkJob` (DataStream) reads the Ethereum raw-logs Parquet
+day-partitions with a continuously-monitoring `FileSource` (one path per day,
+generated from `DATE_START`/`DATE_END`; DataStream because a month spans ~30
+`dt=` directories and the Table filesystem connector takes a single path) and
+writes `RowData` to ClickHouse with the official
+[`flink-connector-clickhouse`](https://github.com/ClickHouse/flink-connector-clickhouse)
+async sink (HTTP + RowBinary, at-least-once, 50k-row batches). It bootstraps
+the database/table DDL over plain HTTP on startup.
 
 ## Build
 
 Requires JDK 17.
 
 ```sh
-mvn test        # planning smoke test: validates DDL options + scenario SQL, no cluster needed
-mvn package     # fat jar with the Kafka connector + avro-confluent format bundled
+mvn test        # no-cluster tests: Kafka DDL/SQL planning + clickhouse mapper/paths/parquet format
+mvn package     # uber jar with the Kafka + ClickHouse connectors and parquet format bundled
 ```
 
 Image (from the repo root, on Apple Silicon add `--platform linux/amd64`):
@@ -60,12 +70,12 @@ Also needs the `streamling-msk` secret and the in-cluster Schema Registry (see
 root README).
 
 ```sh
-kubectl apply -f flink/flink-deployment.yaml
+kubectl apply -f flink/flink-deployment-kafka.yaml
 ```
 
 Configuration lives in the `FlinkDeployment` env vars: `SCENARIO`, `KAFKA_TOPIC`,
 `KAFKA_CONSUMER_GROUP`, plus the MSK connection from the secret. Job parallelism
-is set by `spec.job.parallelism` (4) in `flink-deployment.yaml`. The job manager
+is set by `spec.job.parallelism` (4) in `flink-deployment-kafka.yaml`. The job manager
 runs on the `common` node group; the task manager (3 CPU / 13 Gi, 4 slots,
 parallelism 4) on the `bench` node group.
 
@@ -75,7 +85,7 @@ Per measured run:
 
 1. Set `SCENARIO`, bump `KAFKA_CONSUMER_GROUP`, and set `scenario` in
    `metrics.reporter.otel.scope.variables.additional` to match, then
-   `kubectl apply -f flink/flink-deployment.yaml` — the operator redeploys the
+   `kubectl apply -f flink/flink-deployment-kafka.yaml` — the operator redeploys the
    job. The source always re-reads from earliest (`scan.startup.mode` =
    `earliest-offset`); the fresh group name is so broker-side lag metrics track
    this run instead of a previous run's committed offsets.
@@ -95,6 +105,38 @@ First run against a freshly registered schema: check the task manager logs for
 Avro deserialization errors before trusting numbers — the reader schema is derived
 from the DDL, so a DDL/`user_record.avsc` mismatch surfaces there (nullable
 columns silently null-fill on field-name typos).
+
+### clickhouse scenario
+
+Needs the `r2-credentials` and `clickhouse` secrets (root README) instead of
+the MSK one:
+
+```sh
+kubectl apply -f flink/flink-deployment-clickhouse.yaml
+```
+
+[`flink-deployment-clickhouse.yaml`](flink-deployment-clickhouse.yaml) sets
+`entryClass` to `ClickHouseBenchmarkJob`, stages the `flink-s3-fs-hadoop`
+plugin (`ENABLE_BUILT_IN_PLUGINS`), and points `s3.endpoint` at R2 (path-style,
+region `auto`; credentials flow from the secret env through the s3a default
+chain — but `flinkConfiguration` cannot read pod env, so if you change the
+`r2-credentials` `AWS_ENDPOINT`, edit `s3.endpoint` in the manifest to match).
+Rescope the dataset via `DATE_START`/`DATE_END` (one `FileSource` path per
+day, both inclusive; the default is a single day because streamling cannot
+scope wider, and all engines must read the same data). The DDL bootstrap and
+the sink's connection ping run in `main()` on the job manager, so ClickHouse
+must be reachable from the `common` node group too.
+
+Measure from deploy until the sink's `numRecordsIn` plateaus at the
+ground-truth count (root README), and confirm with
+`SELECT count() FROM benchmark.ethereum_logs_flink FINAL`; `TRUNCATE` the table
+between measured runs. The source monitors the paths continuously (like the
+Kafka scenarios), so the job keeps running after the backlog drains.
+Checkpointing is off (no durable checkpoint storage exists in this setup, and
+the memory-backed default cannot hold the sink's buffered rows), so a failed
+job restarts from scratch and re-reads — same semantics as a restarted
+streamling/bento pod; the at-least-once duplicates collapse via
+ReplacingMergeTree.
 
 ## Local
 

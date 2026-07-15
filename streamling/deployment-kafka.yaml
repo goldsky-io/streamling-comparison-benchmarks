@@ -22,14 +22,14 @@ spec:
             name: streamling-pipelines
       containers:
         - name: streamling
-          image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/streamling:latest
+          image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/streamling:main-ead2228
           imagePullPolicy: Always
           # Scenario selection: projection.yaml or filter.yaml (see configmap.yaml).
           args: ["/opt/streamling/pipelines/projection.yaml"]
           resources:
             requests:
-              cpu: "3"
-              memory: "13Gi"
+              cpu: "0.5"
+              memory: "256Mi"
           volumeMounts:
             - name: pipelines
               mountPath: /opt/streamling/pipelines
@@ -85,3 +85,5 @@ spec:
             # engine/scenario become metric labels; bump scenario per measured run.
             - name: STREAMLING__OPEN_TELEMETRY_METRICS__GLOBAL_TAGS
               value: "engine:streamling,scenario:projection"
+            # - name: STREAMLING__RECORD_BATCH_SIZE
+            #   value: "4096"

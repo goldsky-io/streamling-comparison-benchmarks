@@ -1,0 +1,99 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bento-clickhouse
+  labels:
+    app: bento-clickhouse
+spec:
+  # One-shot run: bento's aws_s3 input has no continuous watch mode without
+  # SQS, so the process exits once the prefix is drained and the Job completes
+  # — wall clock is status.startTime → status.completionTime. Fail visibly
+  # instead of retrying (a retry would silently re-run the whole load).
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: bento-clickhouse
+        # Relabeled onto the scraped metrics by the CloudWatch agent.
+        engine: bento
+        scenario: clickhouse
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "4195"
+        prometheus.io/path: "/metrics"
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: bench
+      volumes:
+        - name: pipelines
+          configMap:
+            name: bento-pipelines
+      containers:
+        - name: bento
+          # Bento is configured entirely by YAML, so it runs the upstream image
+          # directly (no custom build / ECR repo, unlike flink and streamling).
+          image: ghcr.io/warpstreamlabs/bento:1.18.1
+          args: ["-c", "/config/clickhouse.yaml"]
+          ports:
+            # Prometheus metrics (bento_input_received / bento_output_sent, etc.) at /metrics.
+            - name: metrics
+              containerPort: 4195
+          resources:
+            requests:
+              cpu: "3"
+              memory: "13Gi"
+          volumeMounts:
+            - name: pipelines
+              mountPath: /config
+              readOnly: true
+          env:
+            # One day partition — the common scope with streamling/flink (a
+            # plain string prefix like dt=2025-06 would cover a whole month,
+            # but streamling can't match that scope, so keep runs comparable).
+            - name: S3_PREFIX
+              value: "ethereum/raw/logs/v2.0.0/dt=2026-05-15"
+            # R2 (S3 API). The endpoint is interpolated into the input config;
+            # the key pair is picked up by the AWS SDK default chain.
+            - name: AWS_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  name: r2-credentials
+                  key: AWS_ENDPOINT
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: r2-credentials
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: r2-credentials
+                  key: AWS_SECRET_ACCESS_KEY
+            # ClickHouse connection, interpolated into the sql_insert DSN
+            # (native protocol; see configmap.yaml).
+            - name: CLICKHOUSE_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_HOST
+            - name: CLICKHOUSE_NATIVE_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_NATIVE_PORT
+            - name: CLICKHOUSE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_USER
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_PASSWORD
+            - name: CLICKHOUSE_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_DATABASE

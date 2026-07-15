@@ -1,0 +1,116 @@
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: flink-clickhouse-benchmark
+  labels:
+    app: flink-clickhouse-benchmark
+spec:
+  image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/flink:latest
+  imagePullPolicy: Always
+  flinkVersion: v2_2
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "4"
+    rest.profiling.enabled: "true"
+    execution.checkpointing.interval: "60000"
+    # R2 via the flink-s3-fs-hadoop plugin (s3.* keys map to fs.s3a.*);
+    # credentials come from AWS_* pod env through the s3a default chain.
+    # flinkConfiguration cannot read pod env, so the endpoint is repeated here:
+    # it MUST match AWS_ENDPOINT in the r2-credentials secret.
+    s3.endpoint: https://ed5d915e0259fcddb2ab1ce5592040c3.r2.cloudflarestorage.com
+    s3.path.style.access: "true"
+    # Full fs.s3a. prefix (equivalent to s3.) because Flink 2's nested config
+    # rejects s3.endpoint.region as overlapping with the s3.endpoint leaf.
+    fs.s3a.endpoint.region: auto
+    # OpenTelemetry reporter (bundled plugin) pushes OTLP/gRPC straight to the
+    # CloudWatch agent — no scrape port. gRPC endpoint is host:port (no path).
+    metrics.reporters: otel
+    metrics.reporter.otel.factory.class: org.apache.flink.metrics.otel.OpenTelemetryMetricReporterFactory
+    metrics.reporter.otel.exporter.endpoint: http://cloudwatch-agent.amazon-cloudwatch:4317
+    metrics.reporter.otel.exporter.protocol: gRPC
+    metrics.reporter.otel.scope.variables.additional: engine:flink,scenario:clickhouse
+  serviceAccount: flink
+  jobManager:
+    resource:
+      cpu: 1
+      memory: "2Gi"
+    podTemplate:
+      spec:
+        nodeSelector:
+          eks.amazonaws.com/nodegroup: common
+  taskManager:
+    resource:
+      cpu: 3
+      memory: "13Gi"
+    podTemplate:
+      spec:
+        nodeSelector:
+          eks.amazonaws.com/nodegroup: bench
+  podTemplate:
+    spec:
+      containers:
+        - name: flink-main-container
+          env:
+            # Stages the bundled S3 filesystem plugin on the JM (split
+            # enumeration lists R2) and the TMs (readers fetch objects).
+            - name: ENABLE_BUILT_IN_PLUGINS
+              value: "flink-s3-fs-hadoop-2.2.1.jar"
+            # R2 credentials — picked up by the s3a default credential chain.
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: r2-credentials
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: r2-credentials
+                  key: AWS_SECRET_ACCESS_KEY
+            # ClickHouse connection. The DDL bootstrap and the client-config
+            # ping run in main() on the JM, so ClickHouse must be reachable
+            # from the common node group too, not just bench.
+            - name: CLICKHOUSE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_URL
+            - name: CLICKHOUSE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_USER
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_PASSWORD
+            - name: CLICKHOUSE_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse
+                  key: CLICKHOUSE_DATABASE
+            - name: CLICKHOUSE_TABLE
+              value: "ethereum_logs_flink"
+            # Dataset scope: one path per day partition, both dates inclusive.
+            # Default is a single day — the common scope with streamling, whose
+            # file source cannot span multiple day partitions.
+            - name: S3_BASE_PATH
+              value: "s3a://indexed-xyz-wnam/ethereum/raw/logs/v2.0.0"
+            - name: DATE_START
+              value: "2026-05-15"
+            - name: DATE_END
+              value: "2026-05-15"
+  job:
+    jarURI: local:///opt/flink/usrlib/flink-sql-benchmark-1.0.0.jar
+    entryClass: com.goldsky.benchmark.flink.ClickHouseBenchmarkJob
+    parallelism: 4
+  logConfiguration:
+    log4j-console.properties: |+
+      rootLogger = ERROR, STDOUT
+
+      appender.console.name = STDOUT
+      appender.console.type = Console
+      appender.console.layout.type = PatternLayout
+      appender.console.layout.pattern = [%-5level] %d{yyyy-MM-dd HH:mm:ss.SSS} [%t] %c{1} - %msg%n
+
+      logger.flinkcheckpointcoordinator.name = org.apache.flink.runtime.checkpoint.CheckpointCoordinator
+      logger.flinkcheckpointcoordinator.level = INFO

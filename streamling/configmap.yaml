@@ -3,10 +3,11 @@ kind: ConfigMap
 metadata:
   name: streamling-pipelines
 data:
-  # Two benchmark pipelines over the datagen UserRecord schema
-  # (datagen/src/user_record.avsc). Both read the same Avro topic (Confluent
+  # Scenarios 1–2 run over the datagen UserRecord schema
+  # (datagen/src/user_record.avsc): both read the same Avro topic (Confluent
   # wire format + Schema Registry) and discard results in a blackhole sink, so
-  # the benchmark measures source decode + SQL compute only.
+  # they measure source decode + SQL compute only. Scenario 3 reads Parquet
+  # from R2 and writes to ClickHouse, measuring a full source→sink pipeline.
 
   # Scenario 1 — projection: select every payload column (so projection
   # pushdown cannot prune the decode) plus per-row compute; emits every row
@@ -55,3 +56,51 @@ data:
       sink:
         type: blackhole
         from: projected
+
+  # Scenario 3 — clickhouse: Ethereum raw-logs Parquet from R2 (S3 API) into a
+  # ClickHouse ReplacingMergeTree keyed by id. The file source's default mode is
+  # continuous (polls the path for new files, never terminates), matching the
+  # unbounded Kafka scenarios. Edit the path here to rescope the dataset per run
+  # (STREAMLING__* env only overrides app config sections, not pipeline fields).
+  # The path must be a '/'-terminated directory prefix: globs are not expanded
+  # for s3:// URLs, and a prefix above the dt= partition dirs would both ingest
+  # the entire dataset history and add an auto-detected `dt` partition column
+  # to the table — so scope to exactly one day partition, the common
+  # denominator with the flink/bento configs. R2 credentials/endpoint come from
+  # the standard AWS_* env vars; the ClickHouse connection from
+  # STREAMLING__CLICKHOUSE_SINK__* (see deployment-clickhouse.yaml).
+  #
+  # append_only_mode: false auto-creates the plain form
+  # `ENGINE = ReplacingMergeTree() PRIMARY KEY (id) ORDER BY (id)`. The parquet
+  # fields are declared optional, which streamling would map to Nullable(...)
+  # columns — and a Nullable id cannot be the ORDER BY key — so schema_override
+  # pins every column to the same non-Nullable types the flink and bento
+  # scenarios create.
+  clickhouse.yaml: |
+    sources:
+      logs:
+        type: file
+        path: s3://indexed-xyz-wnam/ethereum/raw/logs/v2.0.0/dt=2026-05-15/
+        format: parquet
+        primary_key: id
+    transforms: {}
+    sinks:
+      clickhouse_sink:
+        type: clickhouse
+        from: logs
+        table: ethereum_logs_streamling_100k_05
+        primary_key: id
+        append_only_mode: false
+        batch_size: 100000
+        batch_flush_interval: 1s
+        schema_override:
+          address: String
+          log_index: Int64
+          transaction_hash: String
+          transaction_index: Int64
+          topics: String
+          data: String
+          block_number: Int64
+          block_hash: String
+          block_timestamp: Int64
+          id: String
