@@ -60,7 +60,7 @@ spec:
               value: "3"
             # Preload size: produce N records once, then the Job completes. Edit per run.
             - name: DATAGEN_TOTAL
-              value: "500000"
+              value: "150000000"
             # Optional throughput controls:
             # - name: DATAGEN_RATE
             #   value: "10000"
