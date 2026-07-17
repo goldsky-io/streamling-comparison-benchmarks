@@ -13,7 +13,7 @@
         <java.version>17</java.version>
         <flink.version>2.2.1</flink.version>
         <flink.kafka.connector.version>5.0.0-2.2</flink.kafka.connector.version>
-        <log4j.version>2.17.2</log4j.version>
+        <log4j.version>2.25.4</log4j.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
 
