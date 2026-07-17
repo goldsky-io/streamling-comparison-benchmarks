@@ -39,8 +39,8 @@ spec:
           eks.amazonaws.com/nodegroup: common
   taskManager:
     resource:
-      cpu: 3
-      memory: "13Gi"
+      cpu: 1
+      memory: "4Gi"
     podTemplate:
       spec:
         nodeSelector:

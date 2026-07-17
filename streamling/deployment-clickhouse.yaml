@@ -28,7 +28,10 @@ spec:
           resources:
             requests:
               cpu: "1"
-              memory: "2Gi"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
           volumeMounts:
             - name: pipelines
               mountPath: /opt/streamling/pipelines

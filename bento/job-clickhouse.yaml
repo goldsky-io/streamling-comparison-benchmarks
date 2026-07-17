@@ -41,8 +41,11 @@ spec:
               containerPort: 4195
           resources:
             requests:
-              cpu: "3"
-              memory: "13Gi"
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
           volumeMounts:
             - name: pipelines
               mountPath: /config

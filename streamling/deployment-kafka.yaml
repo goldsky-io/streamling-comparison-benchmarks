@@ -22,14 +22,17 @@ spec:
             name: streamling-pipelines
       containers:
         - name: streamling
-          image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/streamling:main-ead2228
+          image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/streamling:latest
           imagePullPolicy: Always
           # Scenario selection: projection.yaml or filter.yaml (see configmap.yaml).
           args: ["/opt/streamling/pipelines/projection.yaml"]
           resources:
             requests:
-              cpu: "0.5"
-              memory: "256Mi"
+              cpu: "1"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
           volumeMounts:
             - name: pipelines
               mountPath: /opt/streamling/pipelines
