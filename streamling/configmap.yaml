@@ -7,7 +7,8 @@ data:
   # (datagen/src/user_record.avsc): both read the same Avro topic (Confluent
   # wire format + Schema Registry) and discard results in a blackhole sink, so
   # they measure source decode + SQL compute only. Scenario 3 reads Parquet
-  # from R2 and writes to ClickHouse, measuring a full source→sink pipeline.
+  # from a public S3 bucket and writes to ClickHouse, measuring a full
+  # source→sink pipeline.
 
   # Scenario 1 — projection: select every payload column (so projection
   # pushdown cannot prune the decode) plus per-row compute; emits every row
@@ -57,50 +58,63 @@ data:
         type: blackhole
         from: projected
 
-  # Scenario 3 — clickhouse: Ethereum raw-logs Parquet from R2 (S3 API) into a
-  # ClickHouse ReplacingMergeTree keyed by id. The file source's default mode is
-  # continuous (polls the path for new files, never terminates), matching the
-  # unbounded Kafka scenarios. Edit the path here to rescope the dataset per run
-  # (STREAMLING__* env only overrides app config sections, not pipeline fields).
-  # The path must be a '/'-terminated directory prefix: globs are not expanded
-  # for s3:// URLs, and a prefix above the dt= partition dirs would both ingest
-  # the entire dataset history and add an auto-detected `dt` partition column
-  # to the table — so scope to exactly one day partition, the common
-  # denominator with the flink/bento configs. R2 credentials/endpoint come from
-  # the standard AWS_* env vars; the ClickHouse connection from
-  # STREAMLING__CLICKHOUSE_SINK__* (see deployment-clickhouse.yaml).
+  # Scenario 3 — clickhouse: FTW field-boundary Parquet (fiboa) from the public
+  # source.coop bucket into a ClickHouse ReplacingMergeTree. The file source's
+  # default mode is continuous (polls the path for new files, never terminates),
+  # matching the unbounded Kafka scenarios. The bucket is public:
+  # AWS_SKIP_SIGNATURE=true in the deployment makes object_store send unsigned
+  # requests. ClickHouse connection comes from STREAMLING__CLICKHOUSE_SINK__*
+  # (see deployment-clickhouse.yaml).
   #
-  # append_only_mode: false auto-creates the plain form
-  # `ENGINE = ReplacingMergeTree() PRIMARY KEY (id) ORDER BY (id)`. The parquet
-  # fields are declared optional, which streamling would map to Nullable(...)
-  # columns — and a Nullable id cannot be the ORDER BY key — so schema_override
-  # pins every column to the same non-Nullable types the flink and bento
-  # scenarios create.
+  # The transform mirrors the flink mapper / bento mapping: rename the colon
+  # fiboa names to plain identifiers, flatten the nested bbox group to four
+  # bbox_* columns, hex-encode the WKB geometry (the flink ClickHouse
+  # connector cannot write raw bytes, so every engine stores hex for parity),
+  # and derive the dedup key — parquet ids restart at 1 in every file, so id
+  # alone would collapse 3.2B rows to ~8M. md5 of the raw WKB is
+  # content-deterministic: restart replays produce the same row_id and
+  # collapse, instead of accumulating like a random/timestamp suffix would.
+  #
+  # append_only_mode: false auto-creates
+  # `ENGINE = ReplacingMergeTree() PRIMARY KEY (row_id) ORDER BY (row_id)`.
+  # schema_override pins the derived columns non-Nullable (DataFusion marks
+  # md5/encode output nullable; a Nullable ORDER BY key is rejected, and the
+  # flink DDL declares geometry String for parity).
   clickhouse.yaml: |
     sources:
-      logs:
+      fields:
         type: file
-        path: s3://indexed-xyz-wnam/ethereum/raw/logs/v2.0.0/dt=2026-05-15/
+        path: s3://us-west-2.opendata.source.coop/tge-labs/ftw-global-data/predictions/vectors/alpha/results-fiboa/
         format: parquet
         primary_key: id
-    transforms: {}
+    transforms:
+      fields_keyed:
+        type: sql
+        primary_key: row_id
+        sql: |
+          SELECT "metrics:area" AS area,
+                 "metrics:perimeter" AS perimeter,
+                 id,
+                 "determination:datetime" AS determination_datetime,
+                 "determination:method" AS determination_method,
+                 -- The parquet scan can surface geometry as BinaryView, which
+                 -- encode() refuses (md5() coerces it itself), so cast first.
+                 encode(CAST(geometry AS BYTEA), 'hex') AS geometry,
+                 bbox['xmin'] AS bbox_xmin,
+                 bbox['ymin'] AS bbox_ymin,
+                 bbox['xmax'] AS bbox_xmax,
+                 bbox['ymax'] AS bbox_ymax,
+                 concat(id, '_', md5(geometry)) AS row_id
+          FROM fields
     sinks:
       clickhouse_sink:
         type: clickhouse
-        from: logs
-        table: ethereum_logs_streamling_100k_05
-        primary_key: id
+        from: fields_keyed
+        table: ftw_fields_streamling
+        primary_key: row_id
         append_only_mode: false
-        batch_size: 100000
+        batch_size: 1000000
         batch_flush_interval: 1s
         schema_override:
-          address: String
-          log_index: Int64
-          transaction_hash: String
-          transaction_index: Int64
-          topics: String
-          data: String
-          block_number: Int64
-          block_hash: String
-          block_timestamp: Int64
-          id: String
+          geometry: String
+          row_id: String

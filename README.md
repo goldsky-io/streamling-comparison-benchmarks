@@ -20,7 +20,7 @@ streaming pipelines.
 | --- | --- | --- |
 | `projection` | Kafka → select every payload column (defeats projection pushdown, forces full-record decode) plus `lower(country)` and one arithmetic column → blackhole | 1.0 |
 | `filter` | Kafka → thin projection with `id % 10 = 0` (~10% of uniform random ids) → blackhole | ~0.1 |
-| `clickhouse` | Parquet from Cloudflare R2 (S3 API) → ClickHouse `ReplacingMergeTree ORDER BY id` | 1.0 |
+| `clickhouse` | FTW field-boundary Parquet from public S3 → ClickHouse `ReplacingMergeTree ORDER BY row_id` | 1.0 |
 
 `projection` and `filter` run against the datagen `UserRecord` schema
 ([`datagen/src/user_record.avsc`](datagen/src/user_record.avsc)) and sink to a
@@ -31,32 +31,50 @@ the `price` decimal by 1.1 (streamling's DataFusion coerces to Float64, the Flin
 SQL casts `1.1` to DOUBLE); Bento's Confluent decoder surfaces that decimal as raw
 bytes, so it multiplies the numeric `total_bytes` field instead.
 
-`clickhouse` is the first full source→sink scenario: it reads Ethereum raw-log
-Parquet files (flat 10-column schema, all strings/int64s, `id` is the dedup key)
-from `s3://indexed-xyz-wnam/ethereum/raw/logs/v2.0.0/`, Hive-partitioned by day
-(`dt=YYYY-MM-DD/`, ~75 files / ~600 MB / ~2.6M rows per recent day), and writes
-them unmodified to per-engine ClickHouse tables
-(`ethereum_logs_{streamling,flink,bento}`, identical DDL:
-`ENGINE = ReplacingMergeTree ORDER BY id`, non-Nullable columns). The default
-scope is **one day partition** (`dt=2025-06-01`, ~600 MB / ~2.6M rows) — the
-largest scope expressible identically in all three engines: flink takes a date
-range and bento a string prefix, but streamling v0.2.0's file source scopes by
-a single directory prefix (no globs on s3://, and a prefix above `dt=` would
-ingest the whole history plus an auto-detected `dt` partition column), so keep
-every engine pointed at the same day per run for a valid comparison. The source
-is treated as unbounded — streamling and flink keep watching for new files,
-like the Kafka scenarios, so their runs are measured from deploy until the sink
-row count plateaus at the dataset's ground truth. Bento is the exception: its
-`aws_s3` input exits when the prefix is drained, so it runs as a one-shot Job
-whose completion time is the measurement:
+`clickhouse` is the first full source→sink scenario: it reads the
+[Fields of The World](https://source.coop/tge-labs/ftw-global-data) field-boundary
+predictions (fiboa GeoParquet) from the **public** bucket prefix
+`s3://us-west-2.opendata.source.coop/tge-labs/ftw-global-data/predictions/vectors/alpha/results-fiboa/`
+— one flat directory, 1000 files (`ftw_global_00000..00999.parquet`),
+~218 GiB / 3.2B rows (14k–7.7M rows per file) — into per-engine ClickHouse
+tables
+(`ftw_fields_{streamling,flink,bento}`, identical DDL:
+`ENGINE = ReplacingMergeTree ORDER BY row_id`). Each engine applies the same
+transform: rename the colon-separated fiboa fields (`metrics:area` → `area`,
+…), flatten the nested `bbox` group to four `bbox_*` columns, hex-encode the
+WKB `geometry` (the flink ClickHouse connector cannot write raw bytes, so
+every engine stores hex for parity), and derive the dedup key
+`row_id = id || '_' || md5(raw WKB)` — the
+parquet `id`s restart at 1 in every file, so `id` alone would collapse 3.2B
+rows to ~8M, while the content-deterministic md5 keeps rows unique *and* lets
+at-least-once replays collapse. The scope is the **whole dataset**: streamling's
+continuous file source ingests directory prefixes only (no globs or filename
+prefixes on s3://), and since the directory is flat there is no narrower scope 
+every engine can express — flink (any path) and bento (string prefix) could scope 
+tighter, but comparisons must read the same data. The source is treated as unbounded —
+streamling and flink keep watching for new files, like the Kafka scenarios, so
+their runs are measured from deploy until the sink row count plateaus at the
+dataset's ground truth.
+
+The bucket is public but rejects requests signed by principals without S3 IAM
+permissions, so streamling sends unsigned requests (`AWS_SKIP_SIGNATURE`) and
+flink uses the s3a `AnonymousAWSCredentialsProvider` — no AWS credentials
+anywhere (bento reaches the same via the SDK env
+`AWS_AUTH_SCHEME_PREFERENCE=noAuth`). Bento is the exception twice over:
+upstream bento images cannot decode these files at all (a parquet-go thrift
+bug, fixed in v0.30.0), so the scenario runs a custom-built image; and its
+`parquet_decode` materializes each whole object's rows in memory (~31–36 GB
+for the densest 7.7M-row file), so its Job runs with a large limit on a much
+larger node than the other engines — see [`bento/README.md`](bento/README.md)
+for both.
 
 ```sql
--- ground truth, run once on ClickHouse itself (FINAL collapses duplicates):
-SELECT count() FROM s3('https://<r2-endpoint>/indexed-xyz-wnam/ethereum/raw/logs/v2.0.0/dt=2025-06-01/*.parquet', '<key>', '<secret>', Parquet);
--- per-engine result:
-SELECT count() FROM benchmark.ethereum_logs_streamling FINAL;
-SELECT count() FROM benchmark.ethereum_logs_flink FINAL;
-SELECT count() FROM benchmark.ethereum_logs_bento FINAL;
+-- ground truth, run once on ClickHouse itself (the bucket is public — NOSIGN):
+SELECT count() FROM s3('https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/tge-labs/ftw-global-data/predictions/vectors/alpha/results-fiboa/*.parquet', NOSIGN, Parquet);
+-- per-engine result (FINAL collapses restart-replay duplicates):
+SELECT count() FROM benchmark.ftw_fields_streamling FINAL;
+SELECT count() FROM benchmark.ftw_fields_flink FINAL;
+SELECT count() FROM benchmark.ftw_fields_bento FINAL;
 ```
 
 ## Setup
@@ -85,24 +103,15 @@ SELECT count() FROM benchmark.ethereum_logs_bento FINAL;
 
    Keep it in a local `*-secret.yaml` file (gitignored) and `kubectl apply` it.
 
-3. **R2 + ClickHouse secrets** (only for the `clickhouse` scenario) — the R2
-   bucket credentials and an **external** ClickHouse (e.g. ClickHouse Cloud:
-   HTTPS on 8443, native TLS on 9440; `ReplacingMergeTree` is auto-translated
-   to `SharedReplacingMergeTree` there, the DDL is unchanged). Like the MSK
-   secret, keep both in local gitignored `*-secret.yaml` files and
-   `kubectl apply` them:
+3. **ClickHouse secret** (only for the `clickhouse` scenario) — an **external**
+   ClickHouse (e.g. ClickHouse Cloud: HTTPS on 8443, native TLS on 9440;
+   `ReplacingMergeTree` is auto-translated to `SharedReplacingMergeTree` there,
+   the DDL is unchanged). The source bucket is public and read anonymously by
+   every engine, so no S3 credentials secret is needed. Like the
+   MSK secret, keep it in a local gitignored `*-secret.yaml` file and
+   `kubectl apply` it:
 
    ```yaml
-   apiVersion: v1
-   kind: Secret
-   metadata:
-     name: r2-credentials
-   type: Opaque
-   stringData:
-     AWS_ACCESS_KEY_ID: "<r2 access key id>"
-     AWS_SECRET_ACCESS_KEY: "<r2 secret access key>"
-     AWS_ENDPOINT: "https://<account-id>.r2.cloudflarestorage.com"
-   ---
    apiVersion: v1
    kind: Secret
    metadata:

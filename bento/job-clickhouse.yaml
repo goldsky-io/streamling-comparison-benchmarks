@@ -14,7 +14,6 @@ spec:
     metadata:
       labels:
         app: bento-clickhouse
-        # Relabeled onto the scraped metrics by the CloudWatch agent.
         engine: bento
         scenario: clickhouse
       annotations:
@@ -24,16 +23,16 @@ spec:
     spec:
       restartPolicy: Never
       nodeSelector:
-        eks.amazonaws.com/nodegroup: bench
+        eks.amazonaws.com/nodegroup: bench-large
       volumes:
         - name: pipelines
           configMap:
             name: bento-pipelines
       containers:
         - name: bento
-          # Bento is configured entirely by YAML, so it runs the upstream image
-          # directly (no custom build / ECR repo, unlike flink and streamling).
-          image: ghcr.io/warpstreamlabs/bento:1.18.1
+          # Custom build (bento/Dockerfile): upstream images vendor a
+          # parquet-go that cannot decode this dataset — see bento/README.md.
+          image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/bento:1.19-parquet-fix
           args: ["-c", "/config/clickhouse.yaml"]
           ports:
             # Prometheus metrics (bento_input_received / bento_output_sent, etc.) at /metrics.
@@ -41,40 +40,44 @@ spec:
               containerPort: 4195
           resources:
             requests:
-              cpu: "1"
-              memory: "1Gi"
+              cpu: "3"
+              # parquet_decode holds one whole object's rows in memory at
+              # ~4.0–4.6 KB live per row (measured). Row counts per file span
+              # 15k–7.71M (footer scan of all 1000 objects; avg 3.2M), so the
+              # densest file needs 30+ GB live — this sizing is for that
+              # worst case, and anything smaller fails partway through the
+              # dataset. Memory is released between files (verified), so the
+              # single densest file is the whole requirement.
+              memory: "110Gi"
             limits:
-              cpu: "1"
-              memory: "1Gi"
+              cpu: "3"
+              memory: "110Gi"
           volumeMounts:
             - name: pipelines
               mountPath: /config
               readOnly: true
           env:
-            # One day partition — the common scope with streamling/flink (a
-            # plain string prefix like dt=2025-06 would cover a whole month,
-            # but streamling can't match that scope, so keep runs comparable).
+            # Go does not read the cgroup memory limit; without this the GC
+            # lets the heap overshoot into an OOMkill. Keep a bit below the
+            # container memory limit.
+            - name: GOMEMLIMIT
+              value: "105GiB"
+            # Match the CPU limit (Go otherwise sizes itself to the node).
+            - name: GOMAXPROCS
+              value: "3"
+            # The whole flat dataset (1000 files, ~218 GiB) — the common scope
+            # with streamling/flink. To rescope, use a longer filename prefix
+            # (e.g. ".../ftw_global_000" covers 100 files) — bento is the only
+            # engine whose scoping works that way.
             - name: S3_PREFIX
-              value: "ethereum/raw/logs/v2.0.0/dt=2026-05-15"
-            # R2 (S3 API). The endpoint is interpolated into the input config;
-            # the key pair is picked up by the AWS SDK default chain.
-            - name: AWS_ENDPOINT
-              valueFrom:
-                secretKeyRef:
-                  name: r2-credentials
-                  key: AWS_ENDPOINT
-            - name: AWS_ACCESS_KEY_ID
-              valueFrom:
-                secretKeyRef:
-                  name: r2-credentials
-                  key: AWS_ACCESS_KEY_ID
-            - name: AWS_SECRET_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: r2-credentials
-                  key: AWS_SECRET_ACCESS_KEY
-            # ClickHouse connection, interpolated into the sql_insert DSN
-            # (native protocol; see configmap.yaml).
+              value: "tge-labs/ftw-global-data/predictions/vectors/alpha/results-fiboa/"
+            # Bento's AWS credentials config has no anonymous mode, but the
+            # SDK's auth-scheme preference can force unsigned requests — the
+            # public bucket rejects requests signed by principals without S3
+            # IAM permissions, so unsigned is required (no AWS credentials
+            # anywhere, like the other engines).
+            - name: AWS_AUTH_SCHEME_PREFERENCE
+              value: "noAuth"
             - name: CLICKHOUSE_HOST
               valueFrom:
                 secretKeyRef:

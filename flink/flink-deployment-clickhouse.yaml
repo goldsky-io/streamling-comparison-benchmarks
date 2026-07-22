@@ -10,17 +10,22 @@ spec:
   flinkVersion: v2_2
   flinkConfiguration:
     taskmanager.numberOfTaskSlots: "4"
+    # Pure DataStream job: managed memory (RocksDB/batch operators) would sit
+    # unused at its default 40%, and the heap needs it — the sink's batching
+    # (1M records / 1s across 4 subtasks) budgets ~9 Gi worst case against
+    # the ~11 Gi heap this frees.
+    taskmanager.memory.managed.fraction: "0.05"
     rest.profiling.enabled: "true"
     execution.checkpointing.interval: "60000"
-    # R2 via the flink-s3-fs-hadoop plugin (s3.* keys map to fs.s3a.*);
-    # credentials come from AWS_* pod env through the s3a default chain.
-    # flinkConfiguration cannot read pod env, so the endpoint is repeated here:
-    # it MUST match AWS_ENDPOINT in the r2-credentials secret.
-    s3.endpoint: https://ed5d915e0259fcddb2ab1ce5592040c3.r2.cloudflarestorage.com
+    # Public source.coop bucket via the flink-s3-fs-hadoop plugin (s3.* keys
+    # map to fs.s3a.*). The bucket rejects requests signed by principals
+    # without S3 IAM permissions, so requests must be anonymous — no AWS
+    # credentials anywhere in this pod.
+    s3.aws.credentials.provider: org.apache.hadoop.fs.s3a.AnonymousAWSCredentialsProvider
+    # The bucket name contains dots, which breaks TLS with virtual-host
+    # addressing.
     s3.path.style.access: "true"
-    # Full fs.s3a. prefix (equivalent to s3.) because Flink 2's nested config
-    # rejects s3.endpoint.region as overlapping with the s3.endpoint leaf.
-    fs.s3a.endpoint.region: auto
+    fs.s3a.endpoint.region: us-west-2
     # OpenTelemetry reporter (bundled plugin) pushes OTLP/gRPC straight to the
     # CloudWatch agent — no scrape port. gRPC endpoint is host:port (no path).
     metrics.reporters: otel
@@ -50,24 +55,8 @@ spec:
       containers:
         - name: flink-main-container
           env:
-            # Stages the bundled S3 filesystem plugin on the JM (split
-            # enumeration lists R2) and the TMs (readers fetch objects).
             - name: ENABLE_BUILT_IN_PLUGINS
               value: "flink-s3-fs-hadoop-2.2.1.jar"
-            # R2 credentials — picked up by the s3a default credential chain.
-            - name: AWS_ACCESS_KEY_ID
-              valueFrom:
-                secretKeyRef:
-                  name: r2-credentials
-                  key: AWS_ACCESS_KEY_ID
-            - name: AWS_SECRET_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: r2-credentials
-                  key: AWS_SECRET_ACCESS_KEY
-            # ClickHouse connection. The DDL bootstrap and the client-config
-            # ping run in main() on the JM, so ClickHouse must be reachable
-            # from the common node group too, not just bench.
             - name: CLICKHOUSE_URL
               valueFrom:
                 secretKeyRef:
@@ -89,16 +78,24 @@ spec:
                   name: clickhouse
                   key: CLICKHOUSE_DATABASE
             - name: CLICKHOUSE_TABLE
-              value: "ethereum_logs_flink"
-            # Dataset scope: one path per day partition, both dates inclusive.
-            # Default is a single day — the common scope with streamling, whose
-            # file source cannot span multiple day partitions.
-            - name: S3_BASE_PATH
-              value: "s3a://indexed-xyz-wnam/ethereum/raw/logs/v2.0.0"
-            - name: DATE_START
-              value: "2026-05-15"
-            - name: DATE_END
-              value: "2026-05-15"
+              value: "ftw_fields_flink"
+            - name: S3_PATH
+              value: "s3a://us-west-2.opendata.source.coop/tge-labs/ftw-global-data/predictions/vectors/alpha/results-fiboa/"
+            # Sink batching, per sink subtask (4 subtasks at parallelism 4);
+            # defaults live in ClickHouseBenchmarkJob — tune here without an
+            # image rebuild. SINK_MAX_BUFFERED_REQUESTS must stay strictly
+            # greater than SINK_MAX_BATCH_SIZE, and the memory-guard trio
+            # (bytes/in-flight/buffered) is what bounds TM heap worst case.
+            - name: SINK_MAX_BATCH_SIZE
+              value: "250000"
+            - name: SINK_MAX_TIME_IN_BUFFER_MS
+              value: "1000"
+            - name: SINK_MAX_BATCH_SIZE_BYTES
+              value: "536870912"
+            - name: SINK_MAX_IN_FLIGHT_REQUESTS
+              value: "2"
+            - name: SINK_MAX_BUFFERED_REQUESTS
+              value: "300000"
   job:
     jarURI: local:///opt/flink/usrlib/flink-sql-benchmark-1.0.0.jar
     entryClass: com.goldsky.benchmark.flink.ClickHouseBenchmarkJob

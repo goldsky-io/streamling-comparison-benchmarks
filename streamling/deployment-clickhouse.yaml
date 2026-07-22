@@ -37,26 +37,14 @@ spec:
               mountPath: /opt/streamling/pipelines
               readOnly: true
           env:
-            # R2 (S3 API) — the file source's object_store reads these standard
-            # AWS_* vars from the environment; there is no s3 config section.
-            - name: AWS_ACCESS_KEY_ID
-              valueFrom:
-                secretKeyRef:
-                  name: r2-credentials
-                  key: AWS_ACCESS_KEY_ID
-            - name: AWS_SECRET_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: r2-credentials
-                  key: AWS_SECRET_ACCESS_KEY
-            - name: AWS_ENDPOINT
-              valueFrom:
-                secretKeyRef:
-                  name: r2-credentials
-                  key: AWS_ENDPOINT
-            # R2 has no real regions; the SDK still requires a value.
+            # The source bucket is public but rejects requests signed by
+            # credentials without S3 IAM permissions, so requests must be
+            # unsigned. The file source's object_store reads these AWS_* vars
+            # from the environment; there is no s3 config section.
+            - name: AWS_SKIP_SIGNATURE
+              value: "true"
             - name: AWS_REGION
-              value: "auto"
+              value: "us-west-2"
             # ClickHouse sink connection (global app config, not per-sink).
             - name: STREAMLING__CLICKHOUSE_SINK__URL
               valueFrom:

@@ -11,8 +11,6 @@ spec:
   flinkConfiguration:
     taskmanager.numberOfTaskSlots: "4"
     execution.checkpointing.interval: "60000"
-    # No stateful operators, so leave managed memory to the JVM heap instead.
-    # taskmanager.memory.managed.fraction: "0.05"
     rest.profiling.enabled: "true"
     # OpenTelemetry reporter (bundled plugin) pushes OTLP/gRPC straight to the
     # CloudWatch agent — no scrape port. gRPC endpoint is host:port (no path).
@@ -45,8 +43,6 @@ spec:
       containers:
         - name: flink-main-container
           env:
-            # Kafka connection (MSK, SASL/SCRAM). Reuses the shared MSK secret;
-            # the job reads these plain env-var names, matching the secret keys 1:1.
             - name: KAFKA_BOOTSTRAP_SERVERS
               valueFrom:
                 secretKeyRef:
@@ -80,14 +76,14 @@ spec:
             # suffix per measured run so broker-side lag metrics track that run
             # instead of stale committed offsets (see README).
             - name: KAFKA_CONSUMER_GROUP
-              value: "flink-bench-1"
+              value: "flink-bench-23"
             # Scenario selection: projection or filter (see SqlBenchmarkJob).
             - name: SCENARIO
-              value: "projection"
+              value: "filter"
   job:
     jarURI: local:///opt/flink/usrlib/flink-sql-benchmark-1.0.0.jar
     entryClass: com.goldsky.benchmark.flink.SqlBenchmarkJob
-    parallelism: 4
+    parallelism: 1
   logConfiguration:
     log4j-console.properties: |+
       rootLogger = ERROR, STDOUT

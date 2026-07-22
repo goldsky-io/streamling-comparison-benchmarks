@@ -74,4 +74,4 @@ spec:
             # Bump the suffix before each measured run: a fresh consumer group
             # re-reads the topic from oldest (see README).
             - name: KAFKA_CONSUMER_GROUP
-              value: "bento-bench-1"
+              value: "bento-bench-30"

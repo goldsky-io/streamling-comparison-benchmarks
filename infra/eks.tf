@@ -165,6 +165,36 @@ resource "aws_eks_node_group" "bench" {
   }
 }
 
+# resource "aws_eks_node_group" "bench_large" {
+#   cluster_name    = aws_eks_cluster.main.name
+#   node_group_name = "bench-large"
+#   node_role_arn   = aws_iam_role.eks_nodes.arn
+#   subnet_ids      = data.aws_subnets.eks.ids
+#   instance_types  = ["m8i.8xlarge"]
+#   ami_type        = "AL2023_x86_64_STANDARD"
+#   disk_size       = 200
+#
+#   scaling_config {
+#     desired_size = 1
+#     min_size     = 1
+#     max_size     = 1
+#   }
+#
+#   labels = {
+#     "node-type" = "bench-large"
+#   }
+#
+#   depends_on = [
+#     aws_iam_role_policy_attachment.eks_worker_node_policy,
+#     aws_iam_role_policy_attachment.eks_cni_policy,
+#     aws_iam_role_policy_attachment.eks_ecr_policy,
+#   ]
+#
+#   tags = {
+#     Name = "${var.project_name}-bench-large"
+#   }
+# }
+
 resource "aws_eks_addon" "vpc_cni" {
   cluster_name = aws_eks_cluster.main.name
   addon_name   = "vpc-cni"
@@ -174,7 +204,11 @@ resource "aws_eks_addon" "coredns" {
   cluster_name = aws_eks_cluster.main.name
   addon_name   = "coredns"
 
-  depends_on = [aws_eks_node_group.bench, aws_eks_node_group.common]
+  depends_on = [
+    aws_eks_node_group.bench,
+    # aws_eks_node_group.bench_large,
+    aws_eks_node_group.common
+  ]
 }
 
 resource "aws_eks_addon" "kube_proxy" {
@@ -310,6 +344,7 @@ resource "aws_eks_addon" "cloudwatch_observability" {
   depends_on = [
     aws_eks_node_group.common,
     aws_eks_node_group.bench,
+    # aws_eks_node_group.bench_large,
     aws_eks_addon.pod_identity_agent,
   ]
 }

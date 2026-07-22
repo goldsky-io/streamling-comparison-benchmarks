@@ -1,7 +1,7 @@
 # ---- fetch: download the prebuilt linux/x86_64 binary from GitHub releases ----
 FROM alpine:3.21 AS fetch
 
-ARG STREAMLING_VERSION=0.2.0
+ARG STREAMLING_VERSION=0.3.0
 
 RUN apk add --no-cache curl tar \
     && curl -fsSL -o /tmp/streamling.tar.gz \

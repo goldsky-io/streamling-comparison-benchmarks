@@ -25,7 +25,7 @@ spec:
           image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/streamling:latest
           imagePullPolicy: Always
           # Scenario selection: projection.yaml or filter.yaml (see configmap.yaml).
-          args: ["/opt/streamling/pipelines/projection.yaml"]
+          args: ["/opt/streamling/pipelines/filter.yaml"]
           resources:
             requests:
               cpu: "1"
@@ -70,7 +70,7 @@ spec:
             # below), not the group; bump the suffix per measured run so
             # broker-side lag metrics track that run (see README).
             - name: STREAMLING__KAFKA_SOURCE__CONSUMER_GROUP_ID
-              value: "streamling-bench-1"
+              value: "streamling-bench-61"
             # The default ./state.db lands in the read-only /opt/streamling;
             # /tmp is writable and per-pod, so every new pod starts with fresh
             # checkpoint state (stale state would override starting_offsets).

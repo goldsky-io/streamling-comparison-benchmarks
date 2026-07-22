@@ -2,8 +2,9 @@
 
 Streamling benchmark pipelines. The Kafka scenarios read Kafka (Avro via
 Confluent Schema Registry) → SQL → blackhole; the `clickhouse` scenario reads
-Parquet from R2 → ClickHouse. See the [root README](../README.md) for the
-scenario definitions and the overall benchmark protocol.
+FTW field-boundary Parquet from a public S3 bucket → ClickHouse. See the
+[root README](../README.md) for the scenario definitions and the overall
+benchmark protocol.
 
 [`configmap.yaml`](configmap.yaml) holds the pipelines (`projection.yaml`,
 `filter.yaml`, `clickhouse.yaml`); [`deployment-kafka.yaml`](deployment-kafka.yaml) runs one
@@ -11,9 +12,11 @@ of the Kafka scenarios — the pipeline file passed in `args` selects it — and
 [`deployment-clickhouse.yaml`](deployment-clickhouse.yaml) runs the `clickhouse`
 scenario. Kafka/Schema Registry connection comes from `STREAMLING__*` env vars
 fed by the shared `streamling-msk` secret; the `clickhouse` scenario instead
-uses the `r2-credentials` secret (standard `AWS_*` vars — the file source's
-object_store reads the environment) and the `clickhouse` secret
-(`STREAMLING__CLICKHOUSE_SINK__*`), see the root README setup.
+reads the public bucket anonymously (`AWS_SKIP_SIGNATURE=true` +
+`AWS_REGION` env — the file source's object_store reads the environment; the
+bucket rejects requests signed by principals without S3 IAM permissions) and
+uses the `clickhouse` secret (`STREAMLING__CLICKHOUSE_SINK__*`), see the root
+README setup.
 
 ## Build
 
@@ -68,22 +71,20 @@ kubectl apply -f streamling/deployment-clickhouse.yaml
 
 The `file` source runs in its default continuous mode (polls the path for new
 files, never terminates), so the pipeline behaves like the unbounded Kafka
-scenarios. Rescope the dataset by editing the source `path` in
-`configmap.yaml` and re-applying (`STREAMLING__*` env vars only override app
-config sections, not pipeline fields). The path must be a `/`-terminated
-directory prefix — globs are not expanded for `s3://` URLs, and a prefix above
-the `dt=` dirs would ingest the entire dataset history and add an auto-detected
-`dt` partition column to the table — so the scope is always one day partition
-(default `.../dt=2025-06-01/`), and the flink/bento runs must point at the same
-day. When changing the day between runs, `DROP`/`TRUNCATE` the table first.
+scenarios. The SQL transform renames the colon-separated fiboa fields,
+flattens the nested `bbox` group to four `bbox_*` columns, hex-encodes the
+WKB geometry, and derives
+`row_id = id || '_' || md5(geometry)` — the same derivation as the flink
+mapper and the bento mapping (root README explains why).
 Measure from deploy until `streamling_output_rows_total` plateaus at the
 ground-truth count (root README), and confirm with
-`SELECT count() FROM benchmark.ethereum_logs_streamling FINAL`. The sink
-auto-creates the table (`ReplacingMergeTree() PRIMARY KEY (id) ORDER BY (id)`;
-`schema_override` in the pipeline pins non-Nullable columns matching the other
-engines); `TRUNCATE` it between measured runs. Checkpoint state lives in
-`/tmp/state.db` (fresh per pod), so a restarted pod re-reads the prefix from
-scratch — duplicates collapse via ReplacingMergeTree.
+`SELECT count() FROM benchmark.ftw_fields_streamling FINAL`. The sink
+auto-creates the table (`ReplacingMergeTree() PRIMARY KEY (row_id)
+ORDER BY (row_id)`; `schema_override` in the pipeline pins `row_id`
+non-Nullable, since a Nullable ORDER BY key is rejected); `TRUNCATE` it
+between measured runs. Checkpoint state lives in `/tmp/state.db` (fresh per
+pod), so a restarted pod re-reads the prefix from scratch — duplicates
+collapse via ReplacingMergeTree (row_id is content-deterministic).
 
 ## Local
 
@@ -101,12 +102,13 @@ streamling projection.yaml
 ```
 
 The `clickhouse` pipeline runs locally against
-`docker run -p 8123:8123 clickhouse/clickhouse-server` with the R2 credentials
-in the environment (the pipeline already points at a single day partition):
+`docker run -p 8123:8123 clickhouse/clickhouse-server` — the bucket is public,
+so no credentials. The full prefix is ~218 GiB; for a small local run,
+download one object into a local directory and point the source `path` at
+that directory instead (single-object paths don't work — see above):
 
 ```sh
-AWS_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com \
-AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=auto \
+AWS_SKIP_SIGNATURE=true AWS_REGION=us-west-2 \
 STREAMLING__CLICKHOUSE_SINK__URL=http://localhost:8123 \
 STREAMLING__CLICKHOUSE_SINK__DATABASE=default \
 STREAMLING__STATE_BACKEND__SQLITE__DATABASE_PATH=/tmp/streamling-bench-state.db \

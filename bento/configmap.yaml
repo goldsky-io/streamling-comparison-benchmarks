@@ -8,8 +8,8 @@ data:
   # datagen Avro topic via kafka_franz + a Confluent Schema Registry decode,
   # transform with a Bloblang mapping, and discard results in a drop (no-op)
   # output — so they measure source decode + mapping compute only. Scenario 3
-  # reads Parquet from R2 and writes to ClickHouse, measuring a full
-  # source→sink pipeline.
+  # reads Parquet from a public S3 bucket and writes to ClickHouse, measuring
+  # a full source→sink pipeline.
   #
   # Connection settings come from ${ENV} vars (see deployment-kafka.yaml). MSK always
   # uses TLS + SASL/SCRAM, so those are fixed here; only the credentials, broker
@@ -87,10 +87,17 @@ data:
       mapping: |
         root = "bento_" + this
 
-  # Scenario 3 — clickhouse: Ethereum raw-logs Parquet from R2 (S3 API) into a
-  # ClickHouse ReplacingMergeTree keyed by id. Every BINARY parquet column
-  # carries the STRING logical annotation, so all columns decode as plain
-  # strings/ints — no byte/base64 handling.
+  # Scenario 3 — clickhouse: FTW field-boundary Parquet (fiboa) from the
+  # public source.coop bucket into a ClickHouse ReplacingMergeTree keyed by
+  # row_id (parquet ids restart at 1 in every file, so the key is
+  # id + '_' + md5(raw WKB geometry); the WKB itself is stored hex-encoded —
+  # both derived in the mapping below, matching the streamling SQL transform
+  # and the flink mapper).
+  #
+  # Requires the custom image (bento/Dockerfile): upstream bento images vendor
+  # parquet-go v0.29.0, whose thrift decoder desyncs on the boolean statistics
+  # fields these files carry — every file fails at decode. The custom build
+  # bumps parquet-go to v0.30.1, which fixes it (see bento/README.md).
   #
   # Bento has no continuous S3-watch mode without SQS: the aws_s3 input lists
   # the prefix once and closes when it is drained, so the process exits — this
@@ -99,68 +106,88 @@ data:
   clickhouse.yaml: |
     input:
       aws_s3:
-        bucket: indexed-xyz-wnam
-        # A plain string prefix; the default scopes one day partition to stay
-        # comparable with streamling (see job-clickhouse.yaml).
+        bucket: us-west-2.opendata.source.coop
+        # A plain string prefix; the default covers the whole flat dataset
+        # (see job-clickhouse.yaml).
         prefix: "${S3_PREFIX}"
-        region: auto
-        endpoint: "${AWS_ENDPOINT}"
+        region: us-west-2
+        # The bucket name contains dots, which breaks TLS with virtual-host
+        # addressing.
         force_path_style_urls: true
         # Parquet is not row-splittable: read each object whole (one message
-        # per file, ≤ ~30 MB in this dataset), decoded to rows below.
+        # per file, ≤ ~330 MB in this dataset), decoded to rows below.
         scanner:
           to_the_end: {}
     pipeline:
+      # parquet_decode explodes a whole S3 object into one batch of per-row
+      # messages at ~4.6 KB live per row (measured): the biggest ~330 MiB
+      # files decode to ~10 GB, which is why this Job needs its large memory
+      # limit. threads defaults to the core count, which would hold that many
+      # decoded files in memory at once — one at a time bounds the peak.
+      threads: 1
       processors:
         # One structured message per parquet row. The explicit flag pins the
         # plain-array list rendering (the default is slated to flip); this
         # schema has no list columns, so it is inert either way.
         - parquet_decode:
             use_parquet_list_format: false
+        # No mapping processor here on purpose: a mapping would materialize a
+        # second copy of the whole decoded batch (with hex geometry, ~2× per
+        # row) before the output consumes any of it. The renames, bbox
+        # flattening, hex, and row_id derivation happen in args_mapping
+        # below, which runs per insert batch — same per-row work, but only
+        # ~20k rows of derived values are alive at a time.
     output:
       sql_insert:
         driver: clickhouse
         # ClickHouse Cloud native TLS (9440) needs secure=true; for a plain
         # ClickHouse use port 9000 and drop the parameter.
         dsn: "clickhouse://${CLICKHOUSE_USER}:${CLICKHOUSE_PASSWORD}@${CLICKHOUSE_HOST}:${CLICKHOUSE_NATIVE_PORT}/${CLICKHOUSE_DATABASE}?secure=true"
-        table: ethereum_logs_bento
+        table: ftw_fields_bento
         columns:
-          - address
-          - log_index
-          - transaction_hash
-          - transaction_index
-          - topics
-          - data
-          - block_number
-          - block_hash
-          - block_timestamp
+          - area
+          - perimeter
           - id
-        # Order must match columns exactly.
+          - determination_datetime
+          - determination_method
+          - geometry
+          - bbox_xmin
+          - bbox_ymin
+          - bbox_xmax
+          - bbox_ymax
+          - row_id
+        # Order must match columns exactly. Renames the colon-separated fiboa
+        # names, flattens the nested bbox group, hexes the WKB, and derives
+        # the dedup key from the raw bytes — the same derivation as the
+        # streamling SQL transform and the flink mapper. It lives here, not
+        # in a mapping processor, so only one insert batch of derived values
+        # (hex ≈ 2× the WKB) is alive at a time.
         args_mapping: |
           root = [
-            this.address, this.log_index, this.transaction_hash,
-            this.transaction_index, this.topics, this.data,
-            this.block_number, this.block_hash, this.block_timestamp, this.id,
+            this."metrics:area", this."metrics:perimeter", this.id,
+            this."determination:datetime", this."determination:method",
+            this.geometry.encode("hex"), this.bbox.xmin, this.bbox.ymin,
+            this.bbox.xmax, this.bbox.ymax,
+            this.id + "_" + this.geometry.hash("md5").encode("hex"),
           ]
         init_statement: |
-          CREATE TABLE IF NOT EXISTS ethereum_logs_bento (
-            address String,
-            log_index Int64,
-            transaction_hash String,
-            transaction_index Int64,
-            topics String,
-            data String,
-            block_number Int64,
-            block_hash String,
-            block_timestamp Int64,
-            id String
-          ) ENGINE = ReplacingMergeTree ORDER BY id;
-        # ClickHouse wants 10k–100k rows per insert; keep in-flight batches low
-        # so parts don't pile up and upstream parquet decode memory stays capped.
+          CREATE TABLE IF NOT EXISTS ftw_fields_bento (
+            area Nullable(Float32),
+            perimeter Nullable(Float32),
+            id String,
+            determination_datetime Nullable(DateTime64(3)),
+            determination_method Nullable(String),
+            geometry String,
+            bbox_xmin Nullable(Float64),
+            bbox_ymin Nullable(Float64),
+            bbox_xmax Nullable(Float64),
+            bbox_ymax Nullable(Float64),
+            row_id String
+          ) ENGINE = ReplacingMergeTree ORDER BY row_id;
         max_in_flight: 2
         batching:
-          count: 20000
-          period: 5s
+          count: 1000000
+          period: 1s
     metrics:
       prometheus: {}
       # Prefix every metric name (bento emits none by default) to match the

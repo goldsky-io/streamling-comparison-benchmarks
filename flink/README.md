@@ -1,23 +1,36 @@
 # flink
 
 Flink 2.2 benchmark jobs. The Kafka scenarios read Kafka (Avro via Confluent
-Schema Registry) → SQL → blackhole; the `clickhouse` scenario reads Parquet from
-R2 → ClickHouse. See the [root README](../README.md) for the scenario
-definitions and the overall benchmark protocol. Both jobs ship in the same uber
-jar; the `FlinkDeployment`'s `entryClass` selects one.
+Schema Registry) → SQL → blackhole; the `clickhouse` scenario reads FTW
+field-boundary Parquet from a public S3 bucket → ClickHouse. See the
+[root README](../README.md) for the scenario definitions and the overall
+benchmark protocol. Both jobs ship in the same uber jar; the
+`FlinkDeployment`'s `entryClass` selects one.
 
 `SqlBenchmarkJob` (Table API) creates the `kafka_source` table over the datagen
 topic (DDL columns mirror [`user_record.avsc`](../datagen/src/user_record.avsc)),
 runs the scenario selected by the `SCENARIO` env var (`projection` or `filter`),
 and writes to an anonymous blackhole sink.
 
-`ClickHouseBenchmarkJob` (DataStream) reads the Ethereum raw-logs Parquet
-day-partitions with a continuously-monitoring `FileSource` (one path per day,
-generated from `DATE_START`/`DATE_END`; DataStream because a month spans ~30
-`dt=` directories and the Table filesystem connector takes a single path) and
-writes `RowData` to ClickHouse with the official
+`ClickHouseBenchmarkJob` (DataStream) reads the FTW fiboa Parquet prefix with
+a continuously-monitoring `FileSource` (path from the `S3_PATH` env;
+DataStream because the ClickHouse sink is DataStream-only) and writes
+`RowData` to ClickHouse with the official
 [`flink-connector-clickhouse`](https://github.com/ClickHouse/flink-connector-clickhouse)
-async sink (HTTP + RowBinary, at-least-once, 50k-row batches). It bootstraps
+async sink (HTTP + RowBinary, at-least-once). Batching matches the other
+engines' 1M-records / 1s config: with 4 sink subtasks each caps at 250k
+rows with a 1s flush, plus flink-only memory guards (512 MB/batch, 2
+in-flight, 300k buffered per subtask) — the deployment shrinks managed
+memory so the heap can hold that worst case. Every batching knob is a
+`SINK_*` env var in the FlinkDeployment (defaults in the job class), so
+tuning needs a re-apply, not an image rebuild; keep
+`SINK_MAX_BUFFERED_REQUESTS` strictly above `SINK_MAX_BATCH_SIZE`. The sink mapper renames the colon-separated fiboa fields, flattens
+the nested `bbox` group (read via the vectorized `NestedColumnReader`) to
+four `bbox_*` columns, hex-encodes the
+WKB geometry (the connector's RowBinary serializer stringifies `byte[]`, so
+raw bytes cannot be written; the other engines hex for parity), and derives
+`row_id = id + "_" + md5(raw WKB)` — the same derivation as the streamling
+SQL transform and the bento mapping (root README explains why). It bootstraps
 the database/table DDL over plain HTTP on startup.
 
 ## Build
@@ -25,7 +38,7 @@ the database/table DDL over plain HTTP on startup.
 Requires JDK 17.
 
 ```sh
-mvn test        # no-cluster tests: Kafka DDL/SQL planning + clickhouse mapper/paths/parquet format
+mvn test        # no-cluster tests: Kafka DDL/SQL planning + clickhouse mapper/fixture parquet read
 mvn package     # uber jar with the Kafka + ClickHouse connectors and parquet format bundled
 ```
 
@@ -52,9 +65,6 @@ helm install flink-kubernetes-operator flink-operator-repo/flink-kubernetes-oper
 # 3. verify the operator pod is running
 kubectl get pods
 ```
-
-If the Helm repo URL 404s (Apache keeps only the latest release on `downloads`),
-use `https://archive.apache.org/dist/flink/flink-kubernetes-operator-1.15.0/`.
 
 The chart also creates the `flink` service account and its Role/RoleBinding in the
 operator's namespace — that is the `serviceAccount: flink` the `FlinkDeployment`
@@ -108,8 +118,8 @@ columns silently null-fill on field-name typos).
 
 ### clickhouse scenario
 
-Needs the `r2-credentials` and `clickhouse` secrets (root README) instead of
-the MSK one:
+Needs the `clickhouse` secret (root README) instead of the MSK one — the
+source bucket is public and read anonymously:
 
 ```sh
 kubectl apply -f flink/flink-deployment-clickhouse.yaml
@@ -117,20 +127,23 @@ kubectl apply -f flink/flink-deployment-clickhouse.yaml
 
 [`flink-deployment-clickhouse.yaml`](flink-deployment-clickhouse.yaml) sets
 `entryClass` to `ClickHouseBenchmarkJob`, stages the `flink-s3-fs-hadoop`
-plugin (`ENABLE_BUILT_IN_PLUGINS`), and points `s3.endpoint` at R2 (path-style,
-region `auto`; credentials flow from the secret env through the s3a default
-chain — but `flinkConfiguration` cannot read pod env, so if you change the
-`r2-credentials` `AWS_ENDPOINT`, edit `s3.endpoint` in the manifest to match).
-Rescope the dataset via `DATE_START`/`DATE_END` (one `FileSource` path per
-day, both inclusive; the default is a single day because streamling cannot
-scope wider, and all engines must read the same data). The DDL bootstrap and
-the sink's connection ping run in `main()` on the job manager, so ClickHouse
+plugin (`ENABLE_BUILT_IN_PLUGINS`), and configures anonymous s3a access
+(`s3.aws.credentials.provider: …AnonymousAWSCredentialsProvider` — the public
+bucket rejects requests signed by principals without S3 IAM permissions —
+plus path-style addressing, since the dotted bucket name breaks TLS with
+virtual-host URLs). `S3_PATH` accepts any prefix or a single object, but the
+default is the whole dataset — streamling cannot scope narrower, and all
+engines must read the same data. The DDL bootstrap and the
+sink's connection ping run in `main()` on the job manager, so ClickHouse
 must be reachable from the `common` node group too.
 
 Measure from deploy until the sink's `numRecordsIn` plateaus at the
 ground-truth count (root README), and confirm with
-`SELECT count() FROM benchmark.ethereum_logs_flink FINAL`; `TRUNCATE` the table
-between measured runs. The source monitors the paths continuously (like the
+`SELECT count() FROM benchmark.ftw_fields_flink FINAL`; `TRUNCATE` the table
+between measured runs. The DDL bootstrap is `CREATE TABLE IF NOT EXISTS`, so
+after any schema change (or a run with an outdated image) `DROP` the table —
+a stale-schema table silently persists and either corrupts or rejects the
+next run's inserts. The source monitors the paths continuously (like the
 Kafka scenarios), so the job keeps running after the backlog drains.
 Checkpointing is off (no durable checkpoint storage exists in this setup, and
 the memory-backed default cannot hold the sink's buffered rows), so a failed
@@ -140,6 +153,6 @@ ReplacingMergeTree.
 
 ## Local
 
-`.env` (gitignored) holds local defaults for running against a local Kafka +
+Create `.env` (gitignored) to hold local defaults for running against a local Kafka +
 Schema Registry (e.g. the Redpanda one-liner in [`datagen/README.md`](../datagen/README.md)).
 The planning smoke test (`mvn test`) covers SQL/DDL validity without any services.
