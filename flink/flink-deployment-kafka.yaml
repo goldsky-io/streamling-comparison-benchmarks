@@ -83,7 +83,7 @@ spec:
   job:
     jarURI: local:///opt/flink/usrlib/flink-sql-benchmark-1.0.0.jar
     entryClass: com.goldsky.benchmark.flink.SqlBenchmarkJob
-    parallelism: 1
+    parallelism: 4
   logConfiguration:
     log4j-console.properties: |+
       rootLogger = ERROR, STDOUT
