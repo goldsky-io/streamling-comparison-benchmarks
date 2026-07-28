@@ -63,7 +63,11 @@ don't compare these numbers yet.
 |------------|-------------------------|-----|--------|-------|------|----------|----------|
 | Streamling | baseline (0.3.0)        | 3   | 13 GB  | 50k   | 8    | 0.420    | 1.42 GB  |
 | Bento ⚠️   | baseline                | 3   | 110 GB | 122k  | 150  | 1.80     | 70 GB    |
-| Flink      | baseline, parallelism 4 | 3   | 13 GB  | 186k  | 182  | 2.90     | 12.6 GB  |
+| Flink      | baseline, parallelism 4 | 3   | 13 GB  | 265k  | 220  | 2.66     | 12.7 GB  |
+| Flink      | baseline, parallelism 4 | 2   | 13 GB  | 200k  | 160  | 1.96     | 12.7 GB  |
+| Flink      | baseline, parallelism 4 | 1   | 13 GB  | 130k  | 98   | 0.956    | 12.2 GB  |
+| Flink      | baseline, parallelism 1 | 1   | 13 GB  | 85k   | 63   | 0.371    | 11.8 GB  |
+| Flink      | baseline, parallelism 1 | 1   | 4 GB   | 73k   | 53   | 0.423    | 3.56 GB  |
 
 > ⚠️ **Bento memory**: bento is the outlier by design of its parquet path —
 > `parquet_decode` materializes each whole S3 object as ONE in-memory batch
