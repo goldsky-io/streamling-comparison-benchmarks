@@ -61,7 +61,7 @@ don't compare these numbers yet.
 
 | Engine     | Run                     | CPU | Mem    | rec/s | MB/s | CPU used | Mem used |
 |------------|-------------------------|-----|--------|-------|------|----------|----------|
-| Streamling | baseline (0.3.0)        | 3   | 13 GB  | 50k   | 8    | 0.420    | 1.42 GB  |
+| Streamling | baseline (0.4.0rc)      | 3   | 13 GB  | 100k  | 13   | 0.96     | 5.40 GB  |
 | Bento ⚠️   | baseline                | 3   | 110 GB | 122k  | 150  | 1.80     | 70 GB    |
 | Flink      | baseline, parallelism 4 | 3   | 13 GB  | 265k  | 220  | 2.66     | 12.7 GB  |
 | Flink      | baseline, parallelism 4 | 2   | 13 GB  | 200k  | 160  | 1.96     | 12.7 GB  |
