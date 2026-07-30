@@ -149,7 +149,11 @@ Checkpointing is off (no durable checkpoint storage exists in this setup, and
 the memory-backed default cannot hold the sink's buffered rows), so a failed
 job restarts from scratch and re-reads — same semantics as a restarted
 streamling/bento pod; the at-least-once duplicates collapse via
-ReplacingMergeTree.
+ReplacingMergeTree. It is also a hard blocker with this dataset: the
+connector's sink-state serializer uses `writeUTF`, which caps strings at
+64 KB, and giant polygons hex-encode well past that — with checkpointing on,
+any such row buffered at snapshot time fails the checkpoint and (with the
+default zero tolerated failures) restart-loops the job.
 
 ## Local
 

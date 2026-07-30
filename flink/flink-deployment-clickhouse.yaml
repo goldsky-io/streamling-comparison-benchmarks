@@ -16,7 +16,6 @@ spec:
     # the ~11 Gi heap this frees.
     taskmanager.memory.managed.fraction: "0.05"
     rest.profiling.enabled: "true"
-    execution.checkpointing.interval: "60000"
     # Public source.coop bucket via the flink-s3-fs-hadoop plugin (s3.* keys
     # map to fs.s3a.*). The bucket rejects requests signed by principals
     # without S3 IAM permissions, so requests must be anonymous — no AWS
@@ -33,6 +32,12 @@ spec:
     metrics.reporter.otel.exporter.endpoint: http://cloudwatch-agent.amazon-cloudwatch:4317
     metrics.reporter.otel.exporter.protocol: gRPC
     metrics.reporter.otel.scope.variables.additional: engine:flink,scenario:clickhouse
+    # Checkpointing is deliberately off. A checkpoint snapshots the sink's
+    # buffered rows, and the connector's state serializer uses writeUTF,
+    # which rejects strings over 64 KB — this dataset has hex geometries far
+    # beyond that, so every such snapshot fails and restarts the job in a
+    # loop. Without checkpoints a failure re-reads from scratch, like a
+    # restarted streamling/bento pod; ReplacingMergeTree collapses replays.
   serviceAccount: flink
   jobManager:
     resource:
@@ -44,8 +49,8 @@ spec:
           eks.amazonaws.com/nodegroup: common
   taskManager:
     resource:
-      cpu: 1
-      memory: "4Gi"
+      cpu: 3
+      memory: "13Gi"
     podTemplate:
       spec:
         nodeSelector:
@@ -89,7 +94,7 @@ spec:
             - name: SINK_MAX_BATCH_SIZE
               value: "250000"
             - name: SINK_MAX_TIME_IN_BUFFER_MS
-              value: "1000"
+              value: "10000"
             - name: SINK_MAX_BATCH_SIZE_BYTES
               value: "536870912"
             - name: SINK_MAX_IN_FLIGHT_REQUESTS
@@ -102,12 +107,9 @@ spec:
     parallelism: 4
   logConfiguration:
     log4j-console.properties: |+
-      rootLogger = ERROR, STDOUT
+      rootLogger = INFO, STDOUT
 
       appender.console.name = STDOUT
       appender.console.type = Console
       appender.console.layout.type = PatternLayout
       appender.console.layout.pattern = [%-5level] %d{yyyy-MM-dd HH:mm:ss.SSS} [%t] %c{1} - %msg%n
-
-      logger.flinkcheckpointcoordinator.name = org.apache.flink.runtime.checkpoint.CheckpointCoordinator
-      logger.flinkcheckpointcoordinator.level = INFO

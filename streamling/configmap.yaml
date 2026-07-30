@@ -113,8 +113,8 @@ data:
         table: ftw_fields_streamling
         primary_key: row_id
         append_only_mode: false
-        batch_size: 4000000
-        batch_flush_interval: 1s
+        batch_size: 1000000
+        batch_flush_interval: 10s
         parallelism: 4
         schema_override:
           geometry: String

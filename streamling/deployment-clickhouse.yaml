@@ -27,11 +27,11 @@ spec:
           args: ["/opt/streamling/pipelines/clickhouse.yaml"]
           resources:
             requests:
-              cpu: "1"
-              memory: "1Gi"
+              cpu: "3"
+              memory: "13Gi"
             limits:
-              cpu: "1"
-              memory: "1Gi"
+              cpu: "3"
+              memory: "13Gi"
           volumeMounts:
             - name: pipelines
               mountPath: /opt/streamling/pipelines
