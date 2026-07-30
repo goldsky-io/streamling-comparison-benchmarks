@@ -30,7 +30,7 @@ consumer (input) throughput.
 
 Same source and sink as projection, but a thin projection behind
 `id % 10 = 0` (~10% of uniform random ids pass) — predicate evaluation at a
-10:1 source:sink work ratio. rec/s and MB/s show consumer (input) throughput.
+10:1 source:sink work ratio. rec/s and MB/s show the average consumer (input) throughput.
 
 | Engine     | Run                     | CPU | Mem    | rec/s | MB/s | CPU used | Mem used |
 |------------|-------------------------|-----|--------|-------|------|----------|----------|
@@ -47,26 +47,30 @@ Same source and sink as projection, but a thin projection behind
 | Flink      | baseline, parallelism 1 | 1   | 4 GB   | 67k   | 130  | 0.650    | 1.15 GB  |
 | Flink      | baseline, parallelism 1 | 1   | 1 GB   | 66k   | 128  | 0.773    | 461 MB   |
 
-## ClickHouse (WIP)
+## ClickHouse
 
 FTW field-boundary GeoParquet (fiboa) from a public S3 bucket
 (~218 GiB / 3.2B rows across 1000 files) → rename the fiboa fields, flatten
 the nested `bbox` group, hex-encode the WKB geometry, derive the
 `row_id = id + '_' + md5(geometry)` dedup key → ClickHouse Cloud
-`ReplacingMergeTree`. The first full source→sink scenario. rec/s and MB/s
-show writer (output) throughput.
-
-**Work in progress** — single preliminary runs, configs still being tuned;
-don't compare these numbers yet.
+`ReplacingMergeTree`. rec/s and MB/s show the average writer (output) throughput.
 
 | Engine     | Run                     | CPU | Mem    | rec/s | MB/s | CPU used | Mem used |
 |------------|-------------------------|-----|--------|-------|------|----------|----------|
 | Streamling | baseline (0.4.0rc)      | 3   | 13 GB  | 100k  | 13   | 0.96     | 5.40 GB  |
+| Streamling | parallel execution      | 3   | 13 GB  | 220k  | 22   | 1.56     | 3.27 GB  |
+| Streamling | parallel execution      | 2   | 13 GB  | 120k  | 15   | 0.951    | 2.15 GB  |
+| Streamling | parallel execution      | 1   | 13 GB  | 32k   | 4.6  | 0.364    | 1.69 GB  |
+| Streamling | parallel execution      | 3   | 4 GB   | 111k  | 13   | 1.01     | 1.42 GB  |
+| Streamling | parallel execution      | 2   | 4 GB   | 81k   | 11   | 0.646    | 0.857 GB |
+| Streamling | parallel execution      | 1   | 4 GB   | 36k   | 5    | 0.305    | 0.603 GB |
 | Bento ⚠️   | baseline                | 3   | 110 GB | 122k  | 150  | 1.80     | 70 GB    |
 | Flink      | baseline, parallelism 4 | 3   | 13 GB  | 265k  | 220  | 2.66     | 12.7 GB  |
 | Flink      | baseline, parallelism 4 | 2   | 13 GB  | 200k  | 160  | 1.96     | 12.7 GB  |
 | Flink      | baseline, parallelism 4 | 1   | 13 GB  | 130k  | 98   | 0.956    | 12.2 GB  |
 | Flink      | baseline, parallelism 1 | 1   | 13 GB  | 85k   | 63   | 0.371    | 11.8 GB  |
+| Flink      | baseline, parallelism 3 | 3   | 4 GB   | 199k  | 155  | 2.04     | 3.68 GB  |
+| Flink      | baseline, parallelism 2 | 2   | 4 GB   | 153k  | 128  | 1.45     | 3.66 GB  |
 | Flink      | baseline, parallelism 1 | 1   | 4 GB   | 73k   | 53   | 0.423    | 3.56 GB  |
 
 > ⚠️ **Bento memory**: bento is the outlier by design of its parquet path —
