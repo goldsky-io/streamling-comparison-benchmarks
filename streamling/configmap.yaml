@@ -20,6 +20,7 @@ data:
         topic: test.user
         starting_offsets: earliest
         primary_key: id
+        parallelism: 4
     transforms:
       projected:
         type: sql
@@ -45,6 +46,7 @@ data:
         topic: test.user
         starting_offsets: earliest
         primary_key: id
+        parallelism: 4
     transforms:
       projected:
         type: sql
@@ -87,6 +89,8 @@ data:
         path: s3://us-west-2.opendata.source.coop/tge-labs/ftw-global-data/predictions/vectors/alpha/results-fiboa/
         format: parquet
         primary_key: id
+        mode:
+          type: bounded
     transforms:
       fields_keyed:
         type: sql
@@ -113,7 +117,7 @@ data:
         table: ftw_fields_streamling
         primary_key: row_id
         append_only_mode: false
-        batch_size: 1000000
+        batch_size: 250000
         batch_flush_interval: 10s
         parallelism: 4
         schema_override:
