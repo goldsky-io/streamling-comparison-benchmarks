@@ -1,0 +1,137 @@
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: flink-dynamic-table-benchmark
+  labels:
+    app: flink-dynamic-table-benchmark
+spec:
+  image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/flink:latest
+  imagePullPolicy: Always
+  flinkVersion: v2_2
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "4"
+    # This job has no RocksDB state; shrink managed memory so JVM heap is
+    # maximized for the Guava partial lookup cache (each subtask holds up to
+    # LOOKUP_CACHE_MAX_ROWS entries).
+    taskmanager.memory.managed.fraction: "0.05"
+    execution.checkpointing.interval: "60000"
+    rest.profiling.enabled: "true"
+    # OpenTelemetry reporter pushes OTLP/gRPC to the CloudWatch agent.
+    # Match scenario to the tier: dynamic-table-s | m | l | xl | cold-1m | cold-10m.
+    metrics.reporters: otel
+    metrics.reporter.otel.factory.class: org.apache.flink.metrics.otel.OpenTelemetryMetricReporterFactory
+    metrics.reporter.otel.exporter.endpoint: http://cloudwatch-agent.amazon-cloudwatch:4317
+    metrics.reporter.otel.exporter.protocol: gRPC
+    metrics.reporter.otel.scope.variables.additional: engine:flink,scenario:dynamic-table-m
+  serviceAccount: flink
+  jobManager:
+    resource:
+      cpu: 1
+      memory: "2Gi"
+    podTemplate:
+      spec:
+        nodeSelector:
+          eks.amazonaws.com/nodegroup: common
+  taskManager:
+    # Primary sweep profile: 3 CPU / 13Gi (parallelism 4).
+    # Constrained-memory profile: 1 CPU / 1Gi or 4Gi with parallelism: 1 (also
+    # eliminates Flink's P×K per-subtask cache duplication).
+    resource:
+      cpu: 3
+      memory: "13Gi"
+    podTemplate:
+      spec:
+        nodeSelector:
+          eks.amazonaws.com/nodegroup: bench
+  podTemplate:
+    spec:
+      containers:
+        - name: flink-main-container
+          env:
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: KAFKA_SECURITY_PROTOCOL
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SECURITY_PROTOCOL
+            - name: KAFKA_SASL_MECHANISM
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_MECHANISM
+            - name: KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_USERNAME
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_PASSWORD
+            - name: SCHEMA_REGISTRY_URL
+              value: "http://schema-registry:8081"
+            - name: KAFKA_TOPIC
+              value: "test.user"
+            # Bump the suffix per measured run so broker-side lag metrics track
+            # that run cleanly.
+            - name: KAFKA_CONSUMER_GROUP
+              value: "flink-dt-1"
+            - name: SCENARIO
+              value: "dynamic-table"
+            # Tier parameters (defaults match Tier m):
+            #   s:        KEYSPACE_SIZE=10000    LOOKUP_CACHE_MAX_ROWS=11000
+            #   m:        KEYSPACE_SIZE=100000   LOOKUP_CACHE_MAX_ROWS=110000
+            #   l:        KEYSPACE_SIZE=1000000  LOOKUP_CACHE_MAX_ROWS=1100000
+            #   xl:       KEYSPACE_SIZE=10000000 LOOKUP_CACHE_MAX_ROWS=11000000
+            #   cold-1m:  KEYSPACE_SIZE=100000   LOOKUP_CACHE_MAX_ROWS=110000 (TABLE_ROWS=1000000)
+            #   cold-10m: KEYSPACE_SIZE=100000   LOOKUP_CACHE_MAX_ROWS=110000 (TABLE_ROWS=10000000)
+            # Note: LOOKUP_CACHE_MAX_ROWS applies per subtask (P × K across the TM).
+            - name: KEYSPACE_SIZE
+              value: "100000"
+            - name: LOOKUP_CACHE_MAX_ROWS
+              value: "110000"
+            # PostgreSQL lookup backend (RDS).
+            - name: PGHOST
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGHOST
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGDATABASE
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGUSER
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGPASSWORD
+            - name: PGSSLMODE
+              value: "require"
+  job:
+    jarURI: local:///opt/flink/usrlib/flink-sql-benchmark-1.0.0.jar
+    entryClass: com.goldsky.benchmark.flink.SqlBenchmarkJob
+    parallelism: 4
+  logConfiguration:
+    log4j-console.properties: |+
+      rootLogger = ERROR, STDOUT
+
+      appender.console.name = STDOUT
+      appender.console.type = Console
+      appender.console.layout.type = PatternLayout
+      appender.console.layout.pattern = [%-5level] %d{yyyy-MM-dd HH:mm:ss.SSS} [%t] %c{1} - %msg%n
+
+      logger.flinkcheckpointcoordinator.name = org.apache.flink.runtime.checkpoint.CheckpointCoordinator
+      logger.flinkcheckpointcoordinator.level = INFO

@@ -1,0 +1,173 @@
+# One-shot Job that creates (if missing), truncates, and seeds
+# streamling.bench_watchlist in RDS PostgreSQL for a target (K, M) tier,
+# then measures baseline EKS→RDS query RTT with 100 timed SELECT 1 queries.
+#
+# Re-run per tier by updating KEYSPACE_SIZE and TABLE_ROWS (delete the prior
+# Job first because Job pod specs are immutable):
+#   kubectl delete job pg-watchlist-seed --ignore-not-found
+#   kubectl apply -f infra/k8s/pg-watchlist-seed.yaml
+#   kubectl logs -f job/pg-watchlist-seed
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pg-watchlist-seed
+  labels:
+    app: pg-watchlist-seed
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: pg-watchlist-seed
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: common
+      containers:
+        - name: seed
+          image: postgres:17-alpine
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+          env:
+            - name: PGHOST
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGHOST
+            - name: PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGDATABASE
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGUSER
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGPASSWORD
+            - name: PGPORT
+              value: "5432"
+            - name: PGSSLMODE
+              value: "require"
+            # Primary sweep tier parameters (defaults match Tier m):
+            #   Coupled (M = 0.1 * K, eager-favorable as K grows):
+            #     s:        KEYSPACE_SIZE=10000    TABLE_ROWS=1000
+            #     m:        KEYSPACE_SIZE=100000   TABLE_ROWS=10000
+            #     l:        KEYSPACE_SIZE=1000000  TABLE_ROWS=100000
+            #     xl:       KEYSPACE_SIZE=10000000 TABLE_ROWS=1000000
+            #   Decoupled (M >> K, lazy-favorable):
+            #     cold-1m:  KEYSPACE_SIZE=100000   TABLE_ROWS=1000000
+            #     cold-10m: KEYSPACE_SIZE=100000   TABLE_ROWS=10000000
+            - name: KEYSPACE_SIZE
+              value: "10000"
+            - name: TABLE_ROWS
+              value: "1000"
+            - name: SELECTIVITY
+              value: "0.10"
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              case "${KEYSPACE_SIZE}" in
+                ''|*[!0-9]*) echo "ERROR: KEYSPACE_SIZE must be a positive integer" >&2; exit 1 ;;
+              esac
+              case "${TABLE_ROWS}" in
+                ''|*[!0-9]*) echo "ERROR: TABLE_ROWS must be a non-negative integer" >&2; exit 1 ;;
+              esac
+              if [ "${KEYSPACE_SIZE}" -le 0 ]; then
+                echo "ERROR: KEYSPACE_SIZE must be > 0" >&2
+                exit 1
+              fi
+
+              ACTIVE_MATCHES=$(awk -v k="${KEYSPACE_SIZE}" -v s="${SELECTIVITY}" 'BEGIN {
+                if (s < 0 || s > 1) exit 1
+                printf "%d", int(k * s)
+              }') || {
+                echo "ERROR: SELECTIVITY must be in [0, 1] (got ${SELECTIVITY})" >&2
+                exit 1
+              }
+
+              COLD_ROWS=$((TABLE_ROWS - ACTIVE_MATCHES))
+              if [ "${COLD_ROWS}" -lt 0 ]; then
+                echo "ERROR: TABLE_ROWS (${TABLE_ROWS}) < floor(KEYSPACE_SIZE * SELECTIVITY) (${ACTIVE_MATCHES})" >&2
+                exit 1
+              fi
+
+              echo "Seeding streamling.bench_watchlist: K=${KEYSPACE_SIZE}, M=${TABLE_ROWS}, selectivity=${SELECTIVITY} (active=${ACTIVE_MATCHES}, cold=${COLD_ROWS})"
+
+              psql -X -v ON_ERROR_STOP=1 <<SQL
+              CREATE SCHEMA IF NOT EXISTS streamling;
+
+              CREATE TABLE IF NOT EXISTS streamling.bench_watchlist (
+                  value      TEXT PRIMARY KEY,
+                  updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+              );
+
+              CREATE INDEX IF NOT EXISTS idx_bench_watchlist_updated_at
+                  ON streamling.bench_watchlist (updated_at);
+
+              TRUNCATE TABLE streamling.bench_watchlist;
+              SQL
+
+              if [ "${ACTIVE_MATCHES}" -gt 0 ]; then
+                ACTIVE_END=$((ACTIVE_MATCHES - 1))
+                psql -X -v ON_ERROR_STOP=1 -c \
+                  "INSERT INTO streamling.bench_watchlist (value) SELECT g::text FROM generate_series(0, ${ACTIVE_END}) AS g;"
+              fi
+
+              if [ "${COLD_ROWS}" -gt 0 ]; then
+                COLD_END=$((KEYSPACE_SIZE + COLD_ROWS - 1))
+                psql -X -v ON_ERROR_STOP=1 -c \
+                  "INSERT INTO streamling.bench_watchlist (value) SELECT g::text FROM generate_series(${KEYSPACE_SIZE}, ${COLD_END}) AS g;"
+              fi
+
+              psql -X -v ON_ERROR_STOP=1 -c "ANALYZE streamling.bench_watchlist;"
+
+              ACTUAL_ROWS=$(psql -X -q -t -A -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM streamling.bench_watchlist;")
+              echo "Verified row count: ${ACTUAL_ROWS} (expected ${TABLE_ROWS})"
+              if [ "${ACTUAL_ROWS}" != "${TABLE_ROWS}" ]; then
+                echo "ERROR: row count mismatch" >&2
+                exit 1
+              fi
+
+              # Measure query RTT over a single established TLS connection (avoids
+              # conflating TCP/TLS handshake latency with per-query RTT).
+              RTT_COUNT=100
+              {
+                echo "\\o /dev/null"
+                echo "\\timing on"
+                i=0
+                while [ "${i}" -lt "${RTT_COUNT}" ]; do
+                  echo "SELECT 1;"
+                  i=$((i + 1))
+                done
+              } | psql -X -v ON_ERROR_STOP=1 | awk '/^Time:/ { print $2 }' | sort -n | awk '
+                { a[NR] = $1 }
+                END {
+                  if (NR == 0) {
+                    print "ERROR: no RTT samples captured" > "/dev/stderr"
+                    exit 1
+                  }
+                  min = a[1]
+                  max = a[NR]
+                  if (NR % 2 == 1) {
+                    med = a[int(NR / 2) + 1]
+                  } else {
+                    med = (a[NR / 2] + a[NR / 2 + 1]) / 2.0
+                  }
+                  p95_idx = int((NR * 95 + 99) / 100)
+                  if (p95_idx > NR) p95_idx = NR
+                  p95 = a[p95_idx]
+                  printf "EKS->RDS RTT (%d queries): min=%.3fms median=%.3fms p95=%.3fms max=%.3fms\n", NR, min, med, p95, max
+                }
+              '

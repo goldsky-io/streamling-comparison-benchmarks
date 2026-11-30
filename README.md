@@ -12,7 +12,7 @@ streaming pipelines.
 | [`flink/`](flink/) | Flink 2.2 jobs — Table API for the Kafka scenarios, DataStream for `clickhouse` |
 | [`streamling/`](streamling/) | Streamling pipelines (YAML) running the same scenarios |
 | [`bento/`](bento/) | Bento pipelines (YAML) running the same scenarios via Bloblang |
-| [`infra/`](infra/) | Terraform for EKS + MSK + ECR, plus in-cluster support manifests — Schema Registry and Redpanda Console — in `infra/k8s/` |
+| [`infra/`](infra/) | Terraform for EKS + MSK + RDS PostgreSQL + ECR, plus in-cluster support manifests — Schema Registry, Redpanda Console, and Postgres seed/monitor Jobs — in `infra/k8s/` |
 
 ## Scenarios
 
@@ -21,6 +21,7 @@ streaming pipelines.
 | `projection` | Kafka → select every payload column (defeats projection pushdown, forces full-record decode) plus `lower(country)` and one arithmetic column → blackhole | 1.0 |
 | `filter` | Kafka → thin projection with `id % 10 = 0` (~10% of uniform random ids) → blackhole | ~0.1 |
 | `clickhouse` | FTW field-boundary Parquet from public S3 → ClickHouse `ReplacingMergeTree ORDER BY row_id` | 1.0 |
+| `dynamic-table` | Kafka (`test.user`) → Postgres-backed membership lookup on `CAST(id % K AS VARCHAR)` against `streamling.bench_watchlist` → thin projection → blackhole | ~0.1 |
 
 `projection` and `filter` run against the datagen `UserRecord` schema
 ([`datagen/src/user_record.avsc`](datagen/src/user_record.avsc)) and sink to a
@@ -77,12 +78,39 @@ SELECT count() FROM benchmark.ftw_fields_flink FINAL;
 SELECT count() FROM benchmark.ftw_fields_bento FINAL;
 ```
 
+`dynamic-table` evaluates Streamling's cached **Dynamic Tables** (`Postgres`
+backend, eager cursor-paged full-table load) against **Apache Flink SQL** (JDBC
+Lookup Join with `PARTIAL` cache — not DataStream broadcast/CDC) and **Bento**
+(`branch` + `cached` + `sql_select`). The primary matrix sweeps **both**
+regimes so neither eager nor lazy caching is cherry-picked: coupled 10%
+selectivity (`s`: `K=10k / M=1k`, `m`: `K=100k / M=10k`, `l`: `K=1M / M=100k`,
+`xl`: `K=10M / M=1M`, which favors eager load as `K` grows) and decoupled
+`M ≫ K` (`cold-1m`: `K=100k / M=1M`, `cold-10m`: `K=100k / M=10M`, which favors
+lazy per-key caches). Note the semantic scope alongside results: Streamling's
+cached dynamic table is boolean-membership-only and append-only (deletes/updates
+require restart), whereas Flink SQL and Bento provide general-purpose SQL
+enrichment with TTL-expiring caches (and Bento's shared cache decouples
+`PIPELINE_THREADS`/`PG_MAX_CONNS` from cache duplication, while Flink's sync
+JDBC lookup couples parallelism `P` to `P × K` cached entries). Every run
+reuses the existing 300M-row `test.user` topic without regenerating Kafka data
+and measures two phases separately:
+
+1. **Phase 1 — Cache Warmup:** Run `infra/k8s/pg-bench-monitor.yaml` on `common`
+   before deploying the engine pod to record 1s Postgres scan QPS, cumulative
+   `idx_scan` / `seq_scan`, active/total connections, and warmup completion time
+   (15-minute warmup cap).
+2. **Phase 2 — Warm Steady-State:** Once warmed (`idx_qps < 1%` of peak for
+   Flink/Bento, or cursor load complete for Streamling), hold for 3–5 minutes
+   and record `rec/s`, `MB/s`, selectivity (`output / input ≈ 0.10`), `CPU used`,
+   and `Mem used` from CloudWatch.
+
 ## Setup
 
-1. **Infrastructure** — `cd infra && terraform apply` (set `msk_sasl_password` in a
-   local `terraform.tfvars`; it is gitignored). Creates the EKS cluster (`common` +
-   `bench` node groups), the MSK cluster (SASL/SCRAM), and ECR repositories.
-   Then `aws eks update-kubeconfig --name streamling-comparison-benchmarks`.
+1. **Infrastructure** — `cd infra && terraform apply` (set `msk_sasl_password`
+   and `rds_password` in a local `terraform.tfvars`; it is gitignored). Creates
+   the EKS cluster (`common` + `bench` node groups), the MSK cluster
+   (SASL/SCRAM), the RDS PostgreSQL 17 instance (`db.r7g.2xlarge`), and ECR
+   repositories. Then `aws eks update-kubeconfig --name streamling-comparison-benchmarks`.
 
 2. **MSK secret** — every module reads the shared `streamling-msk` secret.
    Get brokers from `terraform output msk_bootstrap_brokers_sasl_scram`:
@@ -132,7 +160,45 @@ SELECT count() FROM benchmark.ftw_fields_bento FINAL;
    Create the database once: `CREATE DATABASE IF NOT EXISTS benchmark` (the
    flink job also issues it on startup). Each engine creates its own table.
 
-4. **Schema Registry** — `kubectl apply -f infra/k8s/schema-registry.yaml`.
+4. **PostgreSQL secret & watchlist seeding** (only for the `dynamic-table`
+   scenario) — get the RDS endpoint from `terraform output rds_address` and
+   create the `streamling-postgres` secret in a local gitignored `*-secret.yaml`
+   file:
+
+   ```yaml
+   apiVersion: v1
+   kind: Secret
+   metadata:
+     name: streamling-postgres
+   type: Opaque
+   stringData:
+     PGHOST: "<terraform output rds_address>"
+     PGDATABASE: "benchmark"
+     PGUSER: "bench"
+     # Avoid URL-reserved characters (@ : / ? % #): Streamling/Flink consume
+     # this raw while Bento interpolates it into a Postgres DSN URL.
+     PGPASSWORD: "<rds_password>"
+   ```
+
+   Seed `streamling.bench_watchlist` for the target tier (edit `KEYSPACE_SIZE`
+   and `TABLE_ROWS` in `infra/k8s/pg-watchlist-seed.yaml`) and start the 1s
+   Postgres telemetry monitor before deploying an engine pod:
+
+   ```sh
+   kubectl delete job pg-watchlist-seed --ignore-not-found
+   kubectl apply -f infra/k8s/pg-watchlist-seed.yaml
+   kubectl logs -f job/pg-watchlist-seed          # verifies row count + EKS→RDS RTT
+
+   kubectl delete job pg-bench-monitor --ignore-not-found
+   kubectl apply -f infra/k8s/pg-bench-monitor.yaml
+   kubectl logs -f job/pg-bench-monitor           # live 1s PG QPS
+
+   # After Phase 2: stop via SIGTERM (don't delete the Job — that discards its logs and summary)
+   kubectl exec job/pg-bench-monitor -- kill -TERM 1
+   kubectl logs job/pg-bench-monitor | sed -n '/=== pg-bench-monitor summary ===/,$p'
+   ```
+
+5. **Schema Registry** — `kubectl apply -f infra/k8s/schema-registry.yaml`.
    Serves `http://schema-registry:8081` in-cluster, backed by MSK.
 
    Optional: **Redpanda Console** — `kubectl apply -f infra/k8s/redpanda-console.yaml`
@@ -141,7 +207,7 @@ SELECT count() FROM benchmark.ftw_fields_bento FINAL;
    the Schema Registry. Access it with
    `kubectl port-forward svc/redpanda-console 8080:80` → `http://localhost:8080`.
 
-5. **Images** — build and push `datagen`, `flink`, and `streamling`. The nodes are
+6. **Images** — build and push `datagen`, `flink`, and `streamling`. The nodes are
    x86_64, so on Apple Silicon build with `--platform linux/amd64`:
 
    ```sh
@@ -158,13 +224,14 @@ SELECT count() FROM benchmark.ftw_fields_bento FINAL;
 All three engines emit metrics into **one CloudWatch pipeline**, queryable with
 **PromQL in CloudWatch Query Studio**. Every application metric carries uniform
 labels **`engine`** (`streamling|flink|bento`) and **`scenario`**
-(`projection|filter|clickhouse`) — bump the scenario value on each engine per
-measured run (streamling's `GLOBAL_TAGS` env, flink's
+(`projection|filter|clickhouse|dynamic-table-<tier>`) — bump the scenario value
+on each engine per measured run (streamling's `GLOBAL_TAGS` env, flink's
 `scope.variables.additional`, bento's `scenario` pod label). The `clickhouse`
-scenario ships as separate always-labeled manifests
-(`streamling/deployment-clickhouse.yaml`, `flink/flink-deployment-clickhouse.yaml`,
-`bento/job-clickhouse.yaml`); run one engine at a time — there is a single
-`bench` node.
+and `dynamic-table` scenarios ship as dedicated manifests
+(`streamling/deployment-{clickhouse,dynamic-table}.yaml`,
+`flink/flink-deployment-{clickhouse,dynamic-table}.yaml`,
+`bento/{job-clickhouse,deployment-dynamic-table}.yaml`); run one engine at a
+time — there is a single `bench` node.
 
 Streamling and flink **push OTLP**; bento is **scraped**. The CloudWatch agent
 (the `amazon-cloudwatch-observability` addon, configured in `infra/eks.tf` via

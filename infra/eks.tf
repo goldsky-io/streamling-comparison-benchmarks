@@ -255,15 +255,21 @@ resource "aws_iam_role_policy_attachment" "cloudwatch_observability_xray" {
 resource "aws_eks_addon" "cloudwatch_observability" {
   cluster_name = aws_eks_cluster.main.name
   addon_name   = "amazon-cloudwatch-observability"
+  # The appended otelConfig below depends on the agent's built-in pipelines,
+  # which change between major versions (v8 added its own OTLP receiver).
+  addon_version = "v8.0.1-eksbuild.1"
 
   pod_identity_association {
     role_arn        = aws_iam_role.cloudwatch_observability.arn
     service_account = "cloudwatch-agent"
   }
 
-  # Append an OpenTelemetry pipeline to the managed CloudWatch agent: receive
-  # OTLP push from streamling (http :4318) and flink (grpc :4317), scrape the
-  # bento Prometheus pods, and forward all of it to CloudWatch's OTLP metrics
+  # Since v8 the agent's built-in `otlp/cw_k8s_otlp` receiver already binds
+  # :4317/:4318 and forwards OTLP metrics to CloudWatch's OTLP endpoint, so
+  # streamling (http :4318) and flink (grpc :4317) push to it directly; a second
+  # OTLP receiver on those ports crash-loops the agent ("address already in use").
+  # Append an OpenTelemetry pipeline to the managed CloudWatch agent: scrape the
+  # bento Prometheus pods, and forward it to CloudWatch's OTLP metrics
   # endpoint, which is queryable with PromQL in Query Studio. The `/cwagent`
   # suffixes keep these components from clashing with the pipelines the agent
   # creates for Container Insights. Uses the cloudwatch-agent service account's
@@ -279,13 +285,6 @@ resource "aws_eks_addon" "cloudwatch_observability" {
     agent = {
       otelConfig = {
         receivers = {
-          "otlp/cwagent" = {
-            # http:4318 for streamling, grpc:4317 for the flink OTel reporter.
-            protocols = {
-              http = { endpoint = "0.0.0.0:4318" }
-              grpc = { endpoint = "0.0.0.0:4317" }
-            }
-          }
           "prometheus/cwagent" = {
             config = {
               scrape_configs = [{
@@ -331,7 +330,7 @@ resource "aws_eks_addon" "cloudwatch_observability" {
           extensions = ["sigv4auth/cwagent"]
           pipelines = {
             "metrics/cwagent" = {
-              receivers  = ["otlp/cwagent", "prometheus/cwagent"]
+              receivers  = ["prometheus/cwagent"]
               processors = ["batch/cwagent"]
               exporters  = ["otlphttp/cwagent"]
             }

@@ -7,12 +7,14 @@ FTW field-boundary Parquet from a public S3 bucket → ClickHouse. See the
 benchmark protocol.
 
 [`configmap.yaml`](configmap.yaml) holds the pipelines (`projection.yaml`,
-`filter.yaml`, `clickhouse.yaml`); [`deployment-kafka.yaml`](deployment-kafka.yaml) runs one
-of the Kafka scenarios — the pipeline file passed in `args` selects it — and
-[`deployment-clickhouse.yaml`](deployment-clickhouse.yaml) runs the `clickhouse`
-scenario. Kafka/Schema Registry connection comes from `STREAMLING__*` env vars
-fed by the shared `streamling-msk` secret; the `clickhouse` scenario instead
-reads the public bucket anonymously (`AWS_SKIP_SIGNATURE=true` +
+`filter.yaml`, `clickhouse.yaml`, and per-tier `dynamic-table-{10k,100k,1m,10m}.yaml`);
+[`deployment-kafka.yaml`](deployment-kafka.yaml) runs `projection` or `filter` —
+the pipeline file passed in `args` selects it — [`deployment-clickhouse.yaml`](deployment-clickhouse.yaml)
+runs `clickhouse`, and [`deployment-dynamic-table.yaml`](deployment-dynamic-table.yaml)
+runs `dynamic-table`. Kafka/Schema Registry connection comes from `STREAMLING__*`
+env vars fed by the shared `streamling-msk` secret; `dynamic-table` additionally
+uses the `streamling-postgres` secret (`STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__*`);
+`clickhouse` instead reads the public bucket anonymously (`AWS_SKIP_SIGNATURE=true` +
 `AWS_REGION` env — the file source's object_store reads the environment; the
 bucket rejects requests signed by principals without S3 IAM permissions) and
 uses the `clickhouse` secret (`STREAMLING__CLICKHOUSE_SINK__*`), see the root
@@ -85,6 +87,34 @@ non-Nullable, since a Nullable ORDER BY key is rejected); `TRUNCATE` it
 between measured runs. Checkpoint state lives in `/tmp/state.db` (fresh per
 pod), so a restarted pod re-reads the prefix from scratch — duplicates
 collapse via ReplacingMergeTree (row_id is content-deterministic).
+
+### dynamic-table scenario
+
+Needs both `streamling-msk` and `streamling-postgres` secrets, plus a seeded
+`streamling.bench_watchlist` table (see root README). Streamling pipeline YAML
+does not interpolate `${ENV}` inside SQL, so each tier has its own entry in
+`configmap.yaml` (`dynamic-table-10k.yaml`, `dynamic-table-100k.yaml`,
+`dynamic-table-1m.yaml`, `dynamic-table-10m.yaml`):
+
+```sh
+kubectl apply -f streamling/configmap.yaml
+kubectl apply -f streamling/deployment-dynamic-table.yaml
+```
+
+Per measured run:
+
+1. Select the tier pipeline in `args`, bump
+   `STREAMLING__KAFKA_SOURCE__CONSUMER_GROUP_ID`, and set `scenario` in
+   `STREAMLING__OPEN_TELEMETRY_METRICS__GLOBAL_TAGS`
+   (`dynamic-table-s|m|l|xl|cold-1m|cold-10m`).
+2. `STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__CACHE_ENABLED=true` eagerly
+   cursor-loads the full Postgres table into local memory at startup and then
+   serves boolean `dynamic_table_check()` from RAM (~1 QPS `MAX(updated_at)`
+   heartbeat in steady state; append-only — deletes/updates require restart).
+   Set it to `false` for ad-hoc uncached checks.
+3. For the decoupled `M ≫ K` primary tiers (`cold-1m`: `M=1M`, `cold-10m`:
+   `M=10M` at `K=100k`), keep `args` on `dynamic-table-100k.yaml` and re-seed
+   Postgres with the target `TABLE_ROWS`.
 
 ## Local
 

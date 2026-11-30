@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: streamling-dynamic-table
+  labels:
+    app: streamling-dynamic-table
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: streamling-dynamic-table
+  template:
+    metadata:
+      labels:
+        app: streamling-dynamic-table
+    spec:
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: bench
+      volumes:
+        - name: pipelines
+          configMap:
+            name: streamling-pipelines
+      containers:
+        - name: streamling
+          image: 306856845084.dkr.ecr.us-east-1.amazonaws.com/streamling-comparison-benchmarks/streamling:latest
+          imagePullPolicy: Always
+          # Tier selection (see configmap.yaml):
+          #   s:        dynamic-table-10k.yaml
+          #   m:        dynamic-table-100k.yaml
+          #   l:        dynamic-table-1m.yaml
+          #   xl:       dynamic-table-10m.yaml
+          #   cold-1m:  dynamic-table-100k.yaml (with TABLE_ROWS=1000000)
+          #   cold-10m: dynamic-table-100k.yaml (with TABLE_ROWS=10000000)
+          args: ["/opt/streamling/pipelines/dynamic-table-100k.yaml"]
+          resources:
+            # Primary sweep profile: 3 CPU / 13Gi. For constrained-memory
+            # comparisons, use 1 CPU / 1Gi (and parallelism: 1 if desired).
+            requests:
+              cpu: "3"
+              memory: "13Gi"
+            limits:
+              cpu: "3"
+              memory: "13Gi"
+          volumeMounts:
+            - name: pipelines
+              mountPath: /opt/streamling/pipelines
+              readOnly: true
+          env:
+            # Kafka source connection (MSK, SASL/SCRAM).
+            - name: STREAMLING__KAFKA_SOURCE__BROKERS
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: STREAMLING__KAFKA_SOURCE__SECURITY_PROTOCOL
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SECURITY_PROTOCOL
+            - name: STREAMLING__KAFKA_SOURCE__SASL_MECHANISM
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_MECHANISM
+            - name: STREAMLING__KAFKA_SOURCE__SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_USERNAME
+            - name: STREAMLING__KAFKA_SOURCE__SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_PASSWORD
+            - name: STREAMLING__KAFKA_SOURCE__SCHEMA_REGISTRY_URL
+              value: "http://schema-registry:8081"
+            # Bump the suffix per measured run so broker-side lag metrics track
+            # that run cleanly.
+            - name: STREAMLING__KAFKA_SOURCE__CONSUMER_GROUP_ID
+              value: "streamling-dt-1"
+            # Dynamic table PostgreSQL backend (RDS).
+            - name: STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__HOST
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGHOST
+            - name: STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__PORT
+              value: "5432"
+            - name: STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__DB
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGDATABASE
+            - name: STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__USER
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGUSER
+            - name: STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGPASSWORD
+            - name: STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__SSLMODE
+              value: "require"
+            - name: STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__CACHE_ENABLED
+              value: "true"
+            # Fresh checkpoint state per pod so every run starts from earliest.
+            - name: STREAMLING__STATE_BACKEND__SQLITE__DATABASE_PATH
+              value: "/tmp/state.db"
+            # Push OTLP metrics to the CloudWatch agent's OTLP receiver.
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__INGESTION_ENDPOINT
+              value: "http://cloudwatch-agent.amazon-cloudwatch:4318/v1/metrics"
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__ENDPOINT_PROTOCOL
+              value: "http/protobuf"
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__BATCH_INTERVAL_SECS
+              value: "10"
+            # Match the selected tier: dynamic-table-s | m | l | xl | cold-1m | cold-10m.
+            - name: STREAMLING__OPEN_TELEMETRY_METRICS__GLOBAL_TAGS
+              value: "engine:streamling,scenario:dynamic-table-m"

@@ -123,3 +123,121 @@ data:
         schema_override:
           geometry: String
           row_id: String
+
+  # Scenario 4 — dynamic-table: Kafka → Postgres-backed dynamic table
+  # membership filter (10% selectivity) → blackhole. Streamling pipeline YAML
+  # does not interpolate ${ENV} inside SQL, so each working-set tier (s/m/l/xl)
+  # has its own entry keyed by K (id % K). Postgres connection and cache mode
+  # come from STREAMLING__DYNAMIC_TABLE_BACKEND__POSTGRES__* in
+  # deployment-dynamic-table.yaml.
+  dynamic-table-10k.yaml: |
+    sources:
+      kafka_source:
+        type: kafka
+        topic: test.user
+        starting_offsets: earliest
+        primary_key: id
+        parallelism: 4
+    transforms:
+      watchlist:
+        type: dynamic_table
+        backend_type: Postgres
+        backend_entity_name: bench_watchlist
+        schema: streamling
+        column: value
+        time_column: updated_at
+      filtered:
+        type: sql
+        primary_key: id
+        sql: |
+          SELECT id, username, email, country, "timestamp"
+          FROM kafka_source
+          WHERE dynamic_table_check('watchlist', CAST(id % 10000 AS VARCHAR))
+    sinks:
+      sink:
+        type: blackhole
+        from: filtered
+
+  dynamic-table-100k.yaml: |
+    sources:
+      kafka_source:
+        type: kafka
+        topic: test.user
+        starting_offsets: earliest
+        primary_key: id
+        parallelism: 4
+    transforms:
+      watchlist:
+        type: dynamic_table
+        backend_type: Postgres
+        backend_entity_name: bench_watchlist
+        schema: streamling
+        column: value
+        time_column: updated_at
+      filtered:
+        type: sql
+        primary_key: id
+        sql: |
+          SELECT id, username, email, country, "timestamp"
+          FROM kafka_source
+          WHERE dynamic_table_check('watchlist', CAST(id % 100000 AS VARCHAR))
+    sinks:
+      sink:
+        type: blackhole
+        from: filtered
+
+  dynamic-table-1m.yaml: |
+    sources:
+      kafka_source:
+        type: kafka
+        topic: test.user
+        starting_offsets: earliest
+        primary_key: id
+        parallelism: 4
+    transforms:
+      watchlist:
+        type: dynamic_table
+        backend_type: Postgres
+        backend_entity_name: bench_watchlist
+        schema: streamling
+        column: value
+        time_column: updated_at
+      filtered:
+        type: sql
+        primary_key: id
+        sql: |
+          SELECT id, username, email, country, "timestamp"
+          FROM kafka_source
+          WHERE dynamic_table_check('watchlist', CAST(id % 1000000 AS VARCHAR))
+    sinks:
+      sink:
+        type: blackhole
+        from: filtered
+
+  dynamic-table-10m.yaml: |
+    sources:
+      kafka_source:
+        type: kafka
+        topic: test.user
+        starting_offsets: earliest
+        primary_key: id
+        parallelism: 4
+    transforms:
+      watchlist:
+        type: dynamic_table
+        backend_type: Postgres
+        backend_entity_name: bench_watchlist
+        schema: streamling
+        column: value
+        time_column: updated_at
+      filtered:
+        type: sql
+        primary_key: id
+        sql: |
+          SELECT id, username, email, country, "timestamp"
+          FROM kafka_source
+          WHERE dynamic_table_check('watchlist', CAST(id % 10000000 AS VARCHAR))
+    sinks:
+      sink:
+        type: blackhole
+        from: filtered

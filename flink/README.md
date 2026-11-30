@@ -9,8 +9,8 @@ benchmark protocol. Both jobs ship in the same uber jar; the
 
 `SqlBenchmarkJob` (Table API) creates the `kafka_source` table over the datagen
 topic (DDL columns mirror [`user_record.avsc`](../datagen/src/user_record.avsc)),
-runs the scenario selected by the `SCENARIO` env var (`projection` or `filter`),
-and writes to an anonymous blackhole sink.
+runs the scenario selected by the `SCENARIO` env var (`projection`, `filter`, or
+`dynamic-table`), and writes to an anonymous blackhole sink.
 
 `ClickHouseBenchmarkJob` (DataStream) reads the FTW fiboa Parquet prefix with
 a continuously-monitoring `FileSource` (path from the `S3_PATH` env;
@@ -38,8 +38,8 @@ the database/table DDL over plain HTTP on startup.
 Requires JDK 17.
 
 ```sh
-mvn test        # no-cluster tests: Kafka DDL/SQL planning + clickhouse mapper/fixture parquet read
-mvn package     # uber jar with the Kafka + ClickHouse connectors and parquet format bundled
+mvn test        # no-cluster tests: Kafka + JDBC lookup DDL/SQL planning + clickhouse mapper/fixture parquet read
+mvn package     # uber jar with Kafka, JDBC (PostgreSQL), ClickHouse connectors, and parquet format bundled
 ```
 
 Image (from the repo root, on Apple Silicon add `--platform linux/amd64`):
@@ -154,6 +154,38 @@ connector's sink-state serializer uses `writeUTF`, which caps strings at
 64 KB, and giant polygons hex-encode well past that — with checkpointing on,
 any such row buffered at snapshot time fails the checkpoint and (with the
 default zero tolerated failures) restart-loops the job.
+
+### dynamic-table scenario
+
+Needs both `streamling-msk` and `streamling-postgres` secrets, a seeded
+`streamling.bench_watchlist` table, and a freshly built Flink image containing
+`flink-connector-jdbc-core`, `flink-connector-jdbc-postgres`, and the PostgreSQL
+JDBC driver:
+
+```sh
+kubectl apply -f flink/flink-deployment-dynamic-table.yaml
+```
+
+[`flink-deployment-dynamic-table.yaml`](flink-deployment-dynamic-table.yaml)
+sets `SCENARIO=dynamic-table` on `SqlBenchmarkJob`, joining `kafka_source`
+against the `watchlist` JDBC lookup table (`lookup.cache = 'PARTIAL'`,
+`cache-missing-key = 'true'`, `expire-after-write = '1h'`). Per measured run:
+
+1. Set `KEYSPACE_SIZE` (`K`) and `LOOKUP_CACHE_MAX_ROWS` (`≥ K`, e.g. `1.1 × K`
+   to avoid premature LRU eviction), bump `KAFKA_CONSUMER_GROUP`, and update
+   `scenario` in `metrics.reporter.otel.scope.variables.additional`
+   (`dynamic-table-s|m|l|xl|cold-1m|cold-10m`).
+2. `flink-connector-jdbc` (`4.0.0-2.0`) supports only `PARTIAL` (or `NONE`)
+   caching, does not implement `SupportsLookupCustomShuffle`, and runs
+   synchronous lookups (1 in-flight query per subtask). Because `test.user` is
+   not partitioned by `id % K`, at `parallelism = P` each subtask warms and
+   holds up to `K` entries (`P × K` queries and entries across the TaskManager)
+   with `P` concurrent PG connections. Run constrained-memory comparisons at
+   `parallelism: 1` for a direct `1×` cache footprint. (An eager full-table
+   load in Flink requires DataStream broadcast state or Flink CDC + temporal
+   join, which is outside this SQL-only JDBC comparison.)
+3. `taskmanager.memory.managed.fraction: "0.05"` maximizes JVM heap for the
+   Guava lookup cache since the job holds no RocksDB state.
 
 ## Local
 
