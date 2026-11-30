@@ -1,0 +1,249 @@
+# Lightweight 1s PostgreSQL telemetry polling Job for Phase 1 warmup and Phase 2
+# steady-state observation without modifying infra/eks.tf or deploying
+# postgres_exporter.
+#
+# Usage:
+#   kubectl delete job pg-bench-monitor --ignore-not-found
+#   kubectl apply -f infra/k8s/pg-bench-monitor.yaml
+#   kubectl logs -f job/pg-bench-monitor
+#
+# Stop it after Phase 2 completes with SIGTERM to PID 1, which prints the final
+# summary and leaves the completed pod's logs readable (deleting the Job
+# deletes the pod and its logs, losing the summary):
+#   kubectl exec job/pg-bench-monitor -- kill -TERM 1
+#   kubectl logs job/pg-bench-monitor | sed -n '/=== pg-bench-monitor summary ===/,$p'
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pg-bench-monitor
+  labels:
+    app: pg-bench-monitor
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: pg-bench-monitor
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: common
+      containers:
+        - name: monitor
+          image: postgres:17-alpine
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          env:
+            - name: PGHOST
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGHOST
+            - name: PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGDATABASE
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGUSER
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGPASSWORD
+            - name: PGPORT
+              value: "5432"
+            - name: PGSSLMODE
+              value: "require"
+            - name: POLL_INTERVAL_SECS
+              value: "1"
+            - name: MAX_DURATION_SECS
+              value: "1200"
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              SAMPLES_FILE="/tmp/pg-bench-samples.tsv"
+              : > "${SAMPLES_FILE}"
+              STOP=0
+              trap 'STOP=1' TERM INT
+
+              QUERY="SELECT
+                extract(epoch from clock_timestamp())::numeric(16,3),
+                coalesce(t.seq_scan, 0),
+                coalesce(t.seq_tup_read, 0),
+                coalesce(t.idx_scan, 0),
+                coalesce(t.idx_tup_fetch, 0),
+                (SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active'),
+                (SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid())
+              FROM (SELECT 1) AS dummy
+              LEFT JOIN pg_stat_user_tables t
+                ON t.schemaname = 'streamling' AND t.relname = 'bench_watchlist';"
+
+              sample() {
+                psql -X -q -t -A -F '|' -v ON_ERROR_STOP=1 -c "${QUERY}"
+              }
+
+              print_summary() {
+                echo ""
+                echo "=== pg-bench-monitor summary ==="
+                awk -F '\t' '
+                  NR == 1 { next }
+                  {
+                    n++
+                    ts = $1
+                    el = $2 + 0
+                    iq = $3 + 0
+                    sq = $4 + 0
+                    cum_idx = $6 + 0
+                    cum_seq = $7 + 0
+                    cum_seq_tup = $8 + 0
+                    act = $9 + 0
+                    tot = $10 + 0
+
+                    if (!seen_activity && (iq > 0 || sq > 0)) {
+                      seen_activity = 1
+                      first_act_ts = ts
+                      first_act_el = el
+                    }
+                    if (iq > peak_iq) {
+                      peak_iq = iq
+                      peak_iq_ts = ts
+                      peak_iq_line = n
+                    }
+                    if (sq > peak_sq) {
+                      peak_sq = sq
+                      peak_sq_ts = ts
+                    }
+                    if (sq > 0) {
+                      last_seq_ts = ts
+                      last_seq_el = el
+                    }
+                    if (act > peak_act) peak_act = act
+                    if (tot > peak_tot) peak_tot = tot
+
+                    row_ts[n] = ts
+                    row_el[n] = el
+                    row_iq[n] = iq
+                  }
+                  END {
+                    printf "samples=%d\n", n
+                    printf "total_idx_scan=%d\n", cum_idx
+                    printf "total_seq_scan=%d\n", cum_seq
+                    printf "total_seq_tup_read=%d\n", cum_seq_tup
+                    printf "peak_idx_qps=%.1f (at %s)\n", peak_iq, (peak_iq > 0 ? peak_iq_ts : "n/a")
+                    printf "peak_seq_qps=%.1f (at %s)\n", peak_sq, (peak_sq > 0 ? peak_sq_ts : "n/a")
+                    printf "peak_active_conns=%d\n", peak_act
+                    printf "peak_total_conns=%d\n", peak_tot
+                    if (seen_activity) {
+                      printf "first_activity_ts=%s (elapsed=%.1fs)\n", first_act_ts, first_act_el
+                    } else {
+                      printf "first_activity_ts=none\n"
+                    }
+                    if (peak_iq > 0) {
+                      threshold = peak_iq * 0.01
+                      warmup_ts = ""
+                      for (i = peak_iq_line + 1; i <= n; i++) {
+                        if (row_iq[i] < threshold) {
+                          warmup_ts = row_ts[i]
+                          warmup_dur = row_el[i] - first_act_el
+                          break
+                        }
+                      }
+                      if (warmup_ts != "") {
+                        printf "idx_warmup_below_1pct_ts=%s (duration=%.1fs, threshold=%.1f qps)\n", warmup_ts, warmup_dur, threshold
+                      } else {
+                        printf "idx_warmup_below_1pct_ts=not_reached (threshold=%.1f qps)\n", threshold
+                      }
+                    }
+                    if (peak_sq > 0) {
+                      printf "last_seq_activity_ts=%s (seq_span=%.1fs)\n", last_seq_ts, (last_seq_el - first_act_el)
+                    }
+                  }
+                ' "${SAMPLES_FILE}"
+              }
+
+              BASELINE=$(sample)
+              IFS='|' read -r start_epoch base_seq base_seq_tup base_idx base_idx_tup _ _ <<EOF
+              ${BASELINE}
+              EOF
+
+              prev_epoch="${start_epoch}"
+              prev_seq="${base_seq}"
+              prev_seq_tup="${base_seq_tup}"
+              prev_idx="${base_idx}"
+              prev_idx_tup="${base_idx_tup}"
+
+              HEADER="ts_utc	elapsed_s	idx_qps	seq_qps	tup_read_s	cum_idx_scan	cum_seq_scan	cum_seq_tup	active_conns	total_conns"
+              printf '%s\n' "${HEADER}" | tee -a "${SAMPLES_FILE}"
+
+              while [ "${STOP}" -eq 0 ]; do
+                sleep "${POLL_INTERVAL_SECS}" &
+                SLEEP_PID=$!
+                wait "${SLEEP_PID}" || true
+                if [ "${STOP}" -ne 0 ]; then
+                  break
+                fi
+
+                ROW=$(sample) || continue
+                IFS='|' read -r cur_epoch cur_seq cur_seq_tup cur_idx cur_idx_tup active_conns total_conns <<EOF
+              ${ROW}
+              EOF
+
+                TS_UTC=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+                LINE=$(awk \
+                  -v ts="${TS_UTC}" \
+                  -v t0="${start_epoch}" \
+                  -v tp="${prev_epoch}" \
+                  -v tc="${cur_epoch}" \
+                  -v b_seq="${base_seq}" \
+                  -v b_seq_tup="${base_seq_tup}" \
+                  -v b_idx="${base_idx}" \
+                  -v p_seq="${prev_seq}" \
+                  -v p_seq_tup="${prev_seq_tup}" \
+                  -v p_idx="${prev_idx}" \
+                  -v p_idx_tup="${prev_idx_tup}" \
+                  -v c_seq="${cur_seq}" \
+                  -v c_seq_tup="${cur_seq_tup}" \
+                  -v c_idx="${cur_idx}" \
+                  -v c_idx_tup="${cur_idx_tup}" \
+                  -v act="${active_conns}" \
+                  -v tot="${total_conns}" \
+                  'BEGIN {
+                    dt = tc - tp
+                    if (dt <= 0) dt = 1
+                    el = tc - t0
+                    idx_qps = (c_idx - p_idx) / dt
+                    seq_qps = (c_seq - p_seq) / dt
+                    tup_s = ((c_seq_tup - p_seq_tup) + (c_idx_tup - p_idx_tup)) / dt
+                    printf "%s\t%.1f\t%.1f\t%.1f\t%.1f\t%d\t%d\t%d\t%d\t%d", \
+                      ts, el, idx_qps, seq_qps, tup_s, \
+                      (c_idx - b_idx), (c_seq - b_seq), (c_seq_tup - b_seq_tup), act, tot
+                  }')
+
+                printf '%s\n' "${LINE}" | tee -a "${SAMPLES_FILE}"
+
+                prev_epoch="${cur_epoch}"
+                prev_seq="${cur_seq}"
+                prev_seq_tup="${cur_seq_tup}"
+                prev_idx="${cur_idx}"
+                prev_idx_tup="${cur_idx_tup}"
+
+                EXCEEDED=$(awk -v t0="${start_epoch}" -v tc="${cur_epoch}" -v max="${MAX_DURATION_SECS}" \
+                  'BEGIN { print ((tc - t0) >= max) ? 1 : 0 }')
+                if [ "${EXCEEDED}" -eq 1 ]; then
+                  break
+                fi
+              done
+
+              print_summary

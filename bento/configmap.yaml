@@ -9,11 +9,13 @@ data:
   # transform with a Bloblang mapping, and discard results in a drop (no-op)
   # output — so they measure source decode + mapping compute only. Scenario 3
   # reads Parquet from a public S3 bucket and writes to ClickHouse, measuring
-  # a full source→sink pipeline.
+  # a full source→sink pipeline. Scenario 4 filters the Kafka topic against a
+  # Postgres watchlist via a cached sql_select lookup.
   #
-  # Connection settings come from ${ENV} vars (see deployment-kafka.yaml). MSK always
-  # uses TLS + SASL/SCRAM, so those are fixed here; only the credentials, broker
-  # list, topic, group, and registry URL are injected.
+  # Connection settings come from ${ENV} vars (see deployment-kafka.yaml and
+  # deployment-dynamic-table.yaml). MSK always uses TLS + SASL/SCRAM, so those
+  # are fixed here; only the credentials, broker list, topic, group, and
+  # registry URL are injected.
 
   # Scenario 1 — projection: keep every decoded column, lower-case country, and
   # add one arithmetic column. Note: the Confluent decoder surfaces the Avro
@@ -192,5 +194,67 @@ data:
       prometheus: {}
       # Prefix every metric name (bento emits none by default) to match the
       # streamling_/flink_ convention. `this` is the metric name.
+      mapping: |
+        root = "bento_" + this
+
+  # Scenario 4 — dynamic-table: Kafka → Postgres-backed cached membership
+  # lookup (10% selectivity) → drop. Inside `cached`, sql_select returns
+  # `[{"value":"..."}]` on hits and `[]` on misses, which the inner mapping
+  # collapses to a 1-byte `"1"` / `"0"` flag before storing in memory — caching
+  # both hits and misses without paying per-entry JSON array overhead or
+  # per-hit JSON parsing in steady state.
+  dynamic-table.yaml: |
+    input:
+      kafka_franz:
+        seed_brokers: [ "${KAFKA_BOOTSTRAP_SERVERS}" ]
+        topics: [ "${KAFKA_TOPIC}" ]
+        consumer_group: "${KAFKA_CONSUMER_GROUP}"
+        start_from_oldest: true
+        tls:
+          enabled: true
+        sasl:
+          - mechanism: SCRAM-SHA-512
+            username: "${KAFKA_SASL_USERNAME}"
+            password: "${KAFKA_SASL_PASSWORD}"
+    cache_resources:
+      - label: watchlist_cache
+        memory:
+          default_ttl: 1h
+          compaction_interval: 5m
+    pipeline:
+      threads: ${PIPELINE_THREADS:16}
+      processors:
+        - schema_registry_decode:
+            url: "${SCHEMA_REGISTRY_URL}"
+            avro_raw_json: true
+        - branch:
+            request_map: 'root = (this.id % ${KEYSPACE_SIZE}).string()'
+            processors:
+              - cached:
+                  cache: watchlist_cache
+                  key: '${! content() }'
+                  processors:
+                    - sql_select:
+                        driver: postgres
+                        dsn: "postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT:5432}/${PGDATABASE}?sslmode=${PGSSLMODE:require}"
+                        table: streamling.bench_watchlist
+                        columns:
+                          - value
+                        where: value = $1
+                        args_mapping: '[ content().string() ]'
+                        conn_max_open: ${PG_MAX_CONNS:16}
+                        conn_max_idle: ${PG_MAX_CONNS:16}
+                    - mapping: 'root = if this.length() > 0 { "1" } else { "0" }'
+            result_map: 'root._matched = content() == "1"'
+        - mapping: |
+            root = if this._matched {
+              this.with("id", "username", "email", "country", "timestamp")
+            } else {
+              deleted()
+            }
+    output:
+      drop: {}
+    metrics:
+      prometheus: {}
       mapping: |
         root = "bento_" + this

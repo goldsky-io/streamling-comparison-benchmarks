@@ -13,6 +13,8 @@
         <java.version>17</java.version>
         <flink.version>2.2.1</flink.version>
         <flink.kafka.connector.version>5.0.0-2.2</flink.kafka.connector.version>
+        <flink.jdbc.connector.version>4.0.0-2.0</flink.jdbc.connector.version>
+        <postgresql.version>42.7.5</postgresql.version>
         <log4j.version>2.17.2</log4j.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
@@ -38,6 +40,23 @@
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-connector-base</artifactId>
             <version>${flink.version}</version>
+        </dependency>
+
+        <!-- dynamic-table scenario: JDBC lookup join against PostgreSQL. -->
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-connector-jdbc-core</artifactId>
+            <version>${flink.jdbc.connector.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-connector-jdbc-postgres</artifactId>
+            <version>${flink.jdbc.connector.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <version>${postgresql.version}</version>
         </dependency>
 
         <!-- clickhouse scenario: official ClickHouse sink (DataStream,

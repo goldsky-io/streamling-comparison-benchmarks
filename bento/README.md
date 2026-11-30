@@ -15,13 +15,16 @@ scenario definitions and the overall benchmark protocol.
 > the fixed library.
 
 [`configmap.yaml`](configmap.yaml) holds the pipelines (`projection.yaml`,
-`filter.yaml`, `clickhouse.yaml`); [`deployment-kafka.yaml`](deployment-kafka.yaml) runs one
-of the Kafka scenarios — the config file passed in `args` selects it — and
-[`job-clickhouse.yaml`](job-clickhouse.yaml) runs the `clickhouse` scenario as a
-one-shot Job (bento's `aws_s3` input exits when the prefix is drained, so unlike
-the other engines there is nothing to keep running). Connections come from
-`${ENV}` interpolation fed by the shared `streamling-msk` secret (Kafka) or the
-`clickhouse` secret (see the root README setup).
+`filter.yaml`, `clickhouse.yaml`, `dynamic-table.yaml`);
+[`deployment-kafka.yaml`](deployment-kafka.yaml) runs `projection` or `filter` —
+the config file passed in `args` selects it — [`job-clickhouse.yaml`](job-clickhouse.yaml)
+runs `clickhouse` as a one-shot Job (bento's `aws_s3` input exits when the
+prefix is drained, so unlike the other engines there is nothing to keep
+running), and [`deployment-dynamic-table.yaml`](deployment-dynamic-table.yaml)
+runs `dynamic-table` using the upstream `ghcr.io/warpstreamlabs/bento:1.18.1`
+image (which already bundles the `postgres` SQL driver). Connections come from
+`${ENV}` interpolation fed by `streamling-msk` (Kafka), `streamling-postgres`
+(RDS PostgreSQL), or `clickhouse` (see the root README setup).
 
 ## Components
 
@@ -166,6 +169,37 @@ ground-truth count (root README); `TRUNCATE` the table and
 `kubectl delete job bento-clickhouse` between measured runs (a Job's pod spec
 is immutable, so re-applying requires deleting it first). `backoffLimit: 0`
 means a mid-run failure is not retried — delete, truncate, and re-apply.
+
+### dynamic-table scenario
+
+Needs both `streamling-msk` and `streamling-postgres` secrets plus a seeded
+`streamling.bench_watchlist` table (see root README). Uses the upstream
+`ghcr.io/warpstreamlabs/bento:1.18.1` image (no custom build needed):
+
+```sh
+kubectl apply -f bento/configmap.yaml
+kubectl apply -f bento/deployment-dynamic-table.yaml
+```
+
+The pipeline (`dynamic-table.yaml`) decodes Avro via `schema_registry_decode`,
+runs a `branch` whose `cached` (`memory` cache, `default_ttl: 1h`) processor
+wraps `sql_select` against `streamling.bench_watchlist` followed by a `mapping`
+that collapses hits/misses into a 1-byte `"1"` / `"0"` flag, and projects
+matching rows (`this._matched`) while dropping non-matches with `deleted()`.
+Caching `"1"` / `"0"` stores both hits and misses for the TTL window without
+paying per-entry JSON array overhead or per-hit JSON parsing in steady state.
+
+Per measured run:
+
+1. Set `KEYSPACE_SIZE` (`K`), bump `KAFKA_CONSUMER_GROUP`, and update the
+   `scenario` pod label (`dynamic-table-s|m|l|xl|cold-1m|cold-10m`).
+2. `PIPELINE_THREADS` and `PG_MAX_CONNS` default to `16` (tunable via env vars
+   without rebuilding). Because `watchlist_cache` is shared process-wide across
+   threads, Bento decouples warmup Postgres concurrency from cache duplication
+   (`1 × K` entries regardless of thread count).
+3. Keep `GOMEMLIMIT` ~10–15% below the container memory limit (`11GiB` for a
+   `13Gi` pod; `~880MiB` for a `1Gi` pod) and match `GOMAXPROCS` to the CPU
+   limit so Go does not overshoot cgroup limits into an OOMKill at large `K`.
 
 ## Local
 

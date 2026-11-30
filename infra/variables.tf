@@ -31,3 +31,27 @@ variable "admin_cidr" {
   type        = string
   description = "CIDR allowed to reach the EKS public API endpoint and admin security-group rules (typically your IP/32)."
 }
+
+variable "rds_instance_class" {
+  type        = string
+  description = "RDS PostgreSQL instance class for the dynamic-table benchmark."
+  default     = "db.r7g.2xlarge"
+}
+
+variable "rds_database" {
+  type        = string
+  description = "Initial RDS PostgreSQL database name."
+  default     = "benchmark"
+}
+
+variable "rds_username" {
+  type        = string
+  description = "Master username for the RDS PostgreSQL instance."
+  default     = "bench"
+}
+
+variable "rds_password" {
+  type        = string
+  description = "Master password for RDS PostgreSQL. Avoid URL-reserved characters (@ : / ? % #) because Bento interpolates it into a DSN URL while Streamling/Flink consume it raw."
+  sensitive   = true
+}

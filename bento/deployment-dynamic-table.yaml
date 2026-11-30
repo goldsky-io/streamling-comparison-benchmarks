@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bento-dynamic-table
+  labels:
+    app: bento-dynamic-table
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bento-dynamic-table
+  template:
+    metadata:
+      labels:
+        app: bento-dynamic-table
+        # Relabeled onto the scraped metrics by the CloudWatch agent; match
+        # the selected tier: dynamic-table-s | m | l | xl | cold-1m | cold-10m.
+        engine: bento
+        scenario: dynamic-table-m
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "4195"
+        prometheus.io/path: "/metrics"
+    spec:
+      nodeSelector:
+        eks.amazonaws.com/nodegroup: bench
+      volumes:
+        - name: pipelines
+          configMap:
+            name: bento-pipelines
+      containers:
+        - name: bento
+          # Upstream bento bundles the postgres SQL driver; no custom build needed.
+          image: ghcr.io/warpstreamlabs/bento:1.18.1
+          args: ["-c", "/config/dynamic-table.yaml"]
+          ports:
+            - name: metrics
+              containerPort: 4195
+          resources:
+            # Primary sweep profile: 3 CPU / 13Gi. For constrained-memory runs
+            # (1 CPU / 1Gi), also adjust GOMEMLIMIT to ~880MiB and GOMAXPROCS to 1.
+            requests:
+              cpu: "3"
+              memory: "13Gi"
+            limits:
+              cpu: "3"
+              memory: "13Gi"
+          volumeMounts:
+            - name: pipelines
+              mountPath: /config
+              readOnly: true
+          env:
+            # Go does not respect container cgroup memory limits; keep ~15%
+            # below the pod memory limit to avoid premature GC-overshoot OOMs.
+            - name: GOMEMLIMIT
+              value: "11GiB"
+            - name: GOMAXPROCS
+              value: "3"
+            # Kafka connection (MSK, SASL/SCRAM).
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: KAFKA_SASL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_USERNAME
+            - name: KAFKA_SASL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-msk
+                  key: KAFKA_SASL_PASSWORD
+            - name: SCHEMA_REGISTRY_URL
+              value: "http://schema-registry:8081"
+            - name: KAFKA_TOPIC
+              value: "test.user"
+            # Bump the suffix before each measured run so the fresh group
+            # re-reads from oldest.
+            - name: KAFKA_CONSUMER_GROUP
+              value: "bento-dt-1"
+            # Tier parameter (defaults match Tier m):
+            #   s:        10000
+            #   m:        100000
+            #   l:        1000000
+            #   xl:       10000000
+            #   cold-1m:  100000 (with TABLE_ROWS=1000000)
+            #   cold-10m: 100000 (with TABLE_ROWS=10000000)
+            - name: KEYSPACE_SIZE
+              value: "100000"
+            - name: PIPELINE_THREADS
+              value: "16"
+            - name: PG_MAX_CONNS
+              value: "16"
+            # PostgreSQL lookup backend (RDS).
+            - name: PGHOST
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGHOST
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGDATABASE
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGUSER
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: streamling-postgres
+                  key: PGPASSWORD
+            - name: PGSSLMODE
+              value: "require"

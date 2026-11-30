@@ -17,3 +17,11 @@ output "eks_cluster_endpoint" {
 output "ecr_repository_urls" {
   value = { for name, repo in aws_ecr_repository.images : name => repo.repository_url }
 }
+
+output "rds_address" {
+  value = aws_db_instance.postgres.address
+}
+
+output "rds_port" {
+  value = aws_db_instance.postgres.port
+}
